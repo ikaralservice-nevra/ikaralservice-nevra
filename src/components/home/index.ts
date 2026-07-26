@@ -1,0 +1,9 @@
+export { default as HeroSection } from './HeroSection';
+export { default as FeaturedProducts } from './FeaturedProducts';
+export { default as NewArrivals } from './NewArrivals';
+export { default as BestSellers } from './BestSellers';
+export { default as CategoriesSection } from './CategoriesSection';
+export { default as BrandsSection } from './BrandsSection';
+export { default as BannersSection } from './BannersSection';
+export { default as FlashSales } from './FlashSales';
+export { default as Newsletter } from './Newsletter';

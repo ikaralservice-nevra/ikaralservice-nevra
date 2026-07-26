@@ -1,0 +1,777 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id            String    @id @default(cuid())
+  googleId      String?   @unique
+  email         String    @unique
+  name          String?
+  image         String?
+  phone         String?
+  role          Role      @default(CUSTOMER)
+  isActive      Boolean   @default(true)
+  emailVerified DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Preferences
+  preferredLanguage       String @default("id")
+  notificationPreferences Json?  @default("{}")
+
+  // Addresses
+  addresses        Address[]
+  orders           Order[]
+  reviews          Review[]
+  wishlist         Wishlist[]
+  cart             Cart?
+  activityLogs     ActivityLog[]
+  sessions         Session[]
+  accounts         Account[]
+  UserVoucher      UserVoucher[]
+  ReviewReply      ReviewReply[]
+  ReturnRequest    ReturnRequest[]
+  ReturnResponse   ReturnResponse[]
+  WarrantyClaim    WarrantyClaim[]
+  WarrantyResponse WarrantyResponse[]
+
+  @@map("users")
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+  session_state     String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+  @@map("accounts")
+}
+
+model Session {
+  id           String   @id
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("sessions")
+}
+
+model VerificationToken {
+  identifier String
+  token      String   @unique
+  expires    DateTime
+
+  @@unique([identifier, token])
+  @@map("verification_tokens")
+}
+
+enum Role {
+  CUSTOMER
+  ADMIN
+  STAFF
+  TECHNICIAN
+}
+
+model Address {
+  id            String   @id @default(cuid())
+  userId        String
+  label         String // Rumah, Kantor, Toko, Lainnya
+  recipientName String
+  phone         String
+  province      String
+  city          String
+  district      String
+  subdistrict   String
+  postalCode    String
+  fullAddress   String   @db.Text
+  latitude      Float?
+  longitude     Float?
+  isDefault     Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  user  User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  Order Order[]
+
+  @@map("addresses")
+}
+
+model Category {
+  id          String   @id @default(cuid())
+  name        String
+  slug        String   @unique
+  description String?  @db.Text
+  image       String?
+  parentId    String?
+  order       Int      @default(0)
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  parent   Category?         @relation("CategoryToCategory", fields: [parentId], references: [id])
+  children Category[]        @relation("CategoryToCategory")
+  products ProductCategory[]
+
+  @@map("categories")
+}
+
+model Brand {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  slug        String   @unique
+  logo        String?
+  description String?  @db.Text
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  models               DeviceModel[]
+  products             Product[]
+  ProductCompatibility ProductCompatibility[]
+
+  @@map("brands")
+}
+
+model DeviceModel {
+  id          String   @id @default(cuid())
+  brandId     String
+  name        String
+  slug        String
+  modelNumber String?
+  year        Int?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  brand           Brand                  @relation(fields: [brandId], references: [id], onDelete: Cascade)
+  products        ProductModel[]
+  compatibilities ProductCompatibility[]
+
+  @@unique([brandId, name])
+  @@map("device_models")
+}
+
+model Product {
+  id               String        @id @default(cuid())
+  sku              String        @unique
+  barcode          String?       @unique
+  name             String
+  slug             String        @unique
+  description      String        @db.Text
+  shortDescription String?
+  status           ProductStatus @default(DRAFT)
+  isFeatured       Boolean       @default(false)
+  isNew            Boolean       @default(false)
+  isBestseller     Boolean       @default(false)
+  weight           Float? // in grams
+  length           Float? // in cm
+  width            Float? // in cm
+  height           Float? // in cm
+  isFragile        Boolean       @default(false)
+  createdAt        DateTime      @default(now())
+  updatedAt        DateTime      @updatedAt
+
+  // Relationships
+  brandId         String?
+  brand           Brand?                 @relation(fields: [brandId], references: [id])
+  categories      ProductCategory[]
+  models          ProductModel[]
+  compatibilities ProductCompatibility[]
+  variants        ProductVariant[]
+  images          ProductImage[]
+  reviews         Review[]
+  wishlist        Wishlist[]
+  cartItems       CartItem[]
+  orderItems      OrderItem[]
+  stocks          Stock[]
+  supplier        Supplier?              @relation(fields: [supplierId], references: [id])
+  supplierId      String?
+  FlashSale       FlashSale[]
+  WarrantyClaim   WarrantyClaim[]
+
+  @@map("products")
+}
+
+enum ProductStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+  OUT_OF_STOCK
+}
+
+model ProductCategory {
+  productId  String
+  categoryId String
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([productId, categoryId])
+  @@map("product_categories")
+}
+
+model ProductModel {
+  productId String
+  modelId   String
+  product   Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  model     DeviceModel @relation(fields: [modelId], references: [id], onDelete: Cascade)
+
+  @@id([productId, modelId])
+  @@map("product_models")
+}
+
+model ProductCompatibility {
+  id            String   @id @default(cuid())
+  productId     String
+  brandId       String?
+  modelId       String?
+  componentType String // LCD, Baterai, Charging Port, dll
+  notes         String?  @db.Text
+  createdAt     DateTime @default(now())
+
+  product Product      @relation(fields: [productId], references: [id], onDelete: Cascade)
+  brand   Brand?       @relation(fields: [brandId], references: [id])
+  model   DeviceModel? @relation(fields: [modelId], references: [id])
+
+  @@map("product_compatibilities")
+}
+
+model ProductVariant {
+  id             String   @id @default(cuid())
+  productId      String
+  name           String // Warna, Kualitas, Kapasitas, dll
+  value          String
+  sku            String?
+  price          Float
+  compareAtPrice Float? // Harga normal untuk diskon
+  costPrice      Float? // Harga beli
+  stock          Int      @default(0)
+  minStock       Int      @default(0)
+  weight         Float?
+  isDefault      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  product    Product        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  images     ProductImage[]
+  stocks     Stock[]
+  cartItems  CartItem[]
+  orderItems OrderItem[]
+
+  @@unique([productId, name, value])
+  @@map("product_variants")
+}
+
+model ProductImage {
+  id        String   @id @default(cuid())
+  productId String?
+  variantId String?
+  url       String
+  altText   String?
+  isPrimary Boolean  @default(false)
+  order     Int      @default(0)
+  createdAt DateTime @default(now())
+
+  product Product?        @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variant ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+
+  @@map("product_images")
+}
+
+model Stock {
+  id          String    @id @default(cuid())
+  productId   String
+  variantId   String?
+  location    String? // Lokasi rak
+  quantity    Int       @default(0)
+  reserved    Int       @default(0) // Stok yang dipesan tetapi belum dikirim
+  supplierId  String?
+  batchNumber String?
+  expiryDate  DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  product   Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variant   ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  supplier  Supplier?       @relation(fields: [supplierId], references: [id])
+  movements StockMovement[]
+
+  @@unique([productId, variantId, location])
+  @@map("stocks")
+}
+
+model StockMovement {
+  id            String       @id @default(cuid())
+  stockId       String
+  type          MovementType
+  quantity      Int
+  referenceId   String? // Order ID, Purchase ID, Return ID
+  referenceType String? // ORDER, PURCHASE, RETURN, ADJUSTMENT
+  notes         String?
+  createdAt     DateTime     @default(now())
+
+  stock Stock @relation(fields: [stockId], references: [id], onDelete: Cascade)
+
+  @@map("stock_movements")
+}
+
+enum MovementType {
+  IN
+  OUT
+  ADJUSTMENT
+  RETURN
+  DAMAGED
+}
+
+model Supplier {
+  id          String   @id @default(cuid())
+  name        String
+  contactName String?
+  phone       String?
+  email       String?
+  address     String?  @db.Text
+  notes       String?  @db.Text
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  products Product[]
+  stocks   Stock[]
+
+  @@map("suppliers")
+}
+
+model Cart {
+  id        String   @id @default(cuid())
+  userId    String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user     User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items    CartItem[]
+  vouchers CartVoucher[]
+
+  @@map("carts")
+}
+
+model CartItem {
+  id        String   @id @default(cuid())
+  cartId    String
+  productId String
+  variantId String?
+  quantity  Int      @default(1)
+  notes     String?  @db.Text
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  cart    Cart            @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  product Product         @relation(fields: [productId], references: [id])
+  variant ProductVariant? @relation(fields: [variantId], references: [id])
+
+  @@unique([cartId, productId, variantId])
+  @@map("cart_items")
+}
+
+model CartVoucher {
+  id        String   @id @default(cuid())
+  cartId    String
+  voucherId String
+  code      String
+  discount  Float
+  createdAt DateTime @default(now())
+
+  cart    Cart    @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  voucher Voucher @relation(fields: [voucherId], references: [id])
+
+  @@unique([cartId, voucherId])
+  @@map("cart_vouchers")
+}
+
+model Voucher {
+  id          String      @id @default(cuid())
+  code        String      @unique
+  name        String
+  description String?     @db.Text
+  type        VoucherType
+  value       Float
+  minPurchase Float? // Minimal pembelian untuk menggunakan voucher
+  maxDiscount Float? // Maksimal diskon yang diberikan
+  startDate   DateTime
+  endDate     DateTime
+  maxUsage    Int? // Maksimal penggunaan voucher
+  usageCount  Int         @default(0)
+  isActive    Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  cartVouchers  CartVoucher[]
+  orderVouchers OrderVoucher[]
+  userVouchers  UserVoucher[]
+
+  @@map("vouchers")
+}
+
+enum VoucherType {
+  PERCENTAGE
+  FIXED_AMOUNT
+  FREE_SHIPPING
+}
+
+model UserVoucher {
+  id        String    @id @default(cuid())
+  userId    String
+  voucherId String
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  voucher Voucher @relation(fields: [voucherId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, voucherId])
+  @@map("user_vouchers")
+}
+
+model Order {
+  id          String      @id @default(cuid())
+  orderNumber String      @unique
+  userId      String?
+  status      OrderStatus @default(PENDING)
+  subtotal    Float
+  discount    Float       @default(0)
+  shippingFee Float       @default(0)
+  total       Float
+  notes       String?     @db.Text
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+
+  // Shipping
+  shippingAddressId String?
+  shippingMethod    String?
+  trackingNumber    String?
+  courier           String?
+  estimatedDelivery DateTime?
+  deliveredAt       DateTime?
+
+  // Payment
+  paymentMethod    String?
+  paymentStatus    PaymentStatus @default(PENDING)
+  paymentReference String?
+  paidAt           DateTime?
+
+  user          User?                @relation(fields: [userId], references: [id])
+  address       Address?             @relation(fields: [shippingAddressId], references: [id])
+  items         OrderItem[]
+  vouchers      OrderVoucher[]
+  statusHistory OrderStatusHistory[]
+  payments      Payment[]
+  Review        Review[]
+  ReturnRequest ReturnRequest[]
+  WarrantyClaim WarrantyClaim[]
+
+  @@map("orders")
+}
+
+enum OrderStatus {
+  PENDING
+  CONFIRMED
+  PROCESSING
+  PACKING
+  SHIPPED
+  DELIVERED
+  COMPLETED
+  CANCELLED
+  REFUNDED
+  RETURNED
+}
+
+enum PaymentStatus {
+  PENDING
+  PAID
+  FAILED
+  REFUNDED
+  EXPIRED
+}
+
+model OrderItem {
+  id        String   @id @default(cuid())
+  orderId   String
+  productId String
+  variantId String?
+  quantity  Int
+  price     Float
+  total     Float
+  notes     String?  @db.Text
+  createdAt DateTime @default(now())
+
+  order         Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  product       Product         @relation(fields: [productId], references: [id])
+  variant       ProductVariant? @relation(fields: [variantId], references: [id])
+  ReturnRequest ReturnRequest[]
+  WarrantyClaim WarrantyClaim[]
+
+  @@map("order_items")
+}
+
+model OrderVoucher {
+  id        String   @id @default(cuid())
+  orderId   String
+  voucherId String
+  code      String
+  discount  Float
+  createdAt DateTime @default(now())
+
+  order   Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  voucher Voucher @relation(fields: [voucherId], references: [id])
+
+  @@unique([orderId, voucherId])
+  @@map("order_vouchers")
+}
+
+model OrderStatusHistory {
+  id        String      @id @default(cuid())
+  orderId   String
+  status    OrderStatus
+  notes     String?     @db.Text
+  createdAt DateTime    @default(now())
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@map("order_status_history")
+}
+
+model Payment {
+  id          String        @id @default(cuid())
+  orderId     String
+  amount      Float
+  method      String
+  status      PaymentStatus @default(PENDING)
+  reference   String? // Transaction ID dari payment gateway
+  rawResponse Json? // Response asli dari payment gateway
+  paidAt      DateTime?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  order Order @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  @@map("payments")
+}
+
+model Review {
+  id         String   @id @default(cuid())
+  productId  String
+  userId     String
+  orderId    String?
+  rating     Int
+  comment    String   @db.Text
+  images     String[] @default([])
+  video      String?
+  isApproved Boolean  @default(false)
+  isVisible  Boolean  @default(true)
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  product Product       @relation(fields: [productId], references: [id], onDelete: Cascade)
+  user    User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  order   Order?        @relation(fields: [orderId], references: [id])
+  replies ReviewReply[]
+
+  @@unique([productId, userId, orderId])
+  @@map("reviews")
+}
+
+model ReviewReply {
+  id        String   @id @default(cuid())
+  reviewId  String
+  userId    String
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+
+  review Review @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id])
+
+  @@map("review_replies")
+}
+
+model Wishlist {
+  id        String   @id @default(cuid())
+  userId    String
+  productId String
+  createdAt DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, productId])
+  @@map("wishlists")
+}
+
+model ActivityLog {
+  id         String   @id @default(cuid())
+  userId     String?
+  action     String
+  entityType String
+  entityId   String
+  oldValue   Json?
+  newValue   Json?
+  ipAddress  String?
+  userAgent  String?
+  createdAt  DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+  @@index([entityType, entityId])
+  @@map("activity_logs")
+}
+
+model Banner {
+  id        String     @id @default(cuid())
+  title     String
+  subtitle  String?
+  image     String
+  link      String?
+  type      BannerType
+  startDate DateTime
+  endDate   DateTime
+  order     Int        @default(0)
+  isActive  Boolean    @default(true)
+  createdAt DateTime   @default(now())
+  updatedAt DateTime   @updatedAt
+
+  @@map("banners")
+}
+
+enum BannerType {
+  PROMO
+  NEW_PRODUCT
+  FLASH_SALE
+  GENERAL
+}
+
+model FlashSale {
+  id        String   @id @default(cuid())
+  productId String
+  startDate DateTime
+  endDate   DateTime
+  salePrice Float
+  quantity  Int?
+  soldCount Int      @default(0)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  product Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@map("flash_sales")
+}
+
+model ReturnRequest {
+  id           String       @id @default(cuid())
+  orderId      String
+  orderItemId  String?
+  userId       String
+  reason       String       @db.Text
+  status       ReturnStatus @default(PENDING)
+  quantity     Int
+  refundAmount Float?
+  notes        String?      @db.Text
+  images       String[]     @default([])
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  order     Order            @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderItem OrderItem?       @relation(fields: [orderItemId], references: [id])
+  user      User             @relation(fields: [userId], references: [id])
+  responses ReturnResponse[]
+
+  @@map("return_requests")
+}
+
+enum ReturnStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PROCESSING
+  COMPLETED
+  CANCELLED
+}
+
+model ReturnResponse {
+  id        String       @id @default(cuid())
+  returnId  String
+  userId    String
+  response  String       @db.Text
+  status    ReturnStatus
+  notes     String?      @db.Text
+  createdAt DateTime     @default(now())
+
+  returnRequest ReturnRequest @relation(fields: [returnId], references: [id], onDelete: Cascade)
+  user          User          @relation(fields: [userId], references: [id])
+
+  @@map("return_responses")
+}
+
+model WarrantyClaim {
+  id          String         @id @default(cuid())
+  orderId     String
+  orderItemId String?
+  userId      String
+  productId   String
+  issue       String         @db.Text
+  status      WarrantyStatus @default(PENDING)
+  notes       String?        @db.Text
+  images      String[]       @default([])
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  order     Order              @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderItem OrderItem?         @relation(fields: [orderItemId], references: [id])
+  user      User               @relation(fields: [userId], references: [id])
+  product   Product            @relation(fields: [productId], references: [id])
+  responses WarrantyResponse[]
+
+  @@map("warranty_claims")
+}
+
+enum WarrantyStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  PROCESSING
+  COMPLETED
+  CANCELLED
+}
+
+model WarrantyResponse {
+  id        String         @id @default(cuid())
+  claimId   String
+  userId    String
+  response  String         @db.Text
+  status    WarrantyStatus
+  notes     String?        @db.Text
+  createdAt DateTime       @default(now())
+
+  claim WarrantyClaim @relation(fields: [claimId], references: [id], onDelete: Cascade)
+  user  User          @relation(fields: [userId], references: [id])
+
+  @@map("warranty_responses")
+}
