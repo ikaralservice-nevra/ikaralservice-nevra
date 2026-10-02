@@ -1,0 +1,8 @@
+.next/
+node_modules/
+.data/
+.env
+*.tar.gz
+
+# build artifacts lama
+.next.*

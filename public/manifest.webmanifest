@@ -1,0 +1,18 @@
+{
+  "name": "iKARAL Command Center",
+  "short_name": "iKARAL",
+  "description": "Command center operasional penjualan, inbox WhatsApp, dan AI agent iKARAL.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0c0c10",
+  "theme_color": "#ff6a00",
+  "lang": "id-ID",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "/icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

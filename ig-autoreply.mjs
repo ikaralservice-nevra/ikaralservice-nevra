@@ -1,0 +1,570 @@
+#!/usr/bin/env node
+/**
+ * iKARAL — BALAS OTOMATIS DM INSTAGRAM (produksi)
+ * ---------------------------------------------------------------------------
+ * Versi 3 (29 Sep 2026, perintah Kapten): terhubung ke "DAPUR AGENT AI".
+ *   - Karakter/aturan agent dibaca dari tabel `agent_profile` (halaman /agent-lab).
+ *   - Pengetahuan dari `agent_knowledge` (upload dokumen / OCR).
+ *   - Harga dari `agent_price_items` (manual) + sumber API opsional
+ *     (pos.ikaral.id / service.ikaral.id) dengan cache `agent_price_cache`.
+ *   - Konfigurasi mesin (on/off, mode, batas) tetap di `ig_autoreply_config`.
+ *
+ * Alur: baca pesan IN baru → susun prompt → model → penjaga fakta → draft/kirim.
+ * Guardrail: keyword komplain → handoff · window Meta · jeda · batas/jam ·
+ *            jam buka toko · hanya pesan terbaru · hormati ai_paused/handoff.
+ * Log: .data/ig-autoreply.log · Ledger: tabel ig_autoreply
+ */
+import { DatabaseSync } from "node:sqlite";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { factGuard } from "./fact-guard.mjs";
+
+const ROOT = process.env.IKARAL_APP_ROOT || path.dirname(fileURLToPath(import.meta.url));
+const DB_PATH = path.join(ROOT, ".data", "ikaral.db");
+const LOG_FILE = path.join(ROOT, ".data", "ig-autoreply.log");
+
+const IG_TOKEN = process.env.IG_ACCESS_TOKEN || process.env.IG_TOKEN || "";
+const IG_DEVICE_ID = process.env.IG_DEVICE_ID || "dev_ig_applepalu";
+const OUR_USERNAME = process.env.OUR_IG_USERNAME || "ikaral_appleservicepalu";
+const IG_API = "https://graph.instagram.com/v21.0";
+const STORE = process.env.IG_STORE || "Palu";
+
+const CFG = {
+  enabled: String(process.env.AUTO_REPLY_ENABLED || "true") !== "false",
+  mode: String(process.env.AUTO_REPLY_MODE || "draft").toLowerCase() === "send" ? "send" : "draft",
+  store_facts: "",
+  min_gap_sec: Number(process.env.AUTO_REPLY_MIN_GAP_SEC || 300),
+  max_per_hour: Number(process.env.AUTO_REPLY_MAX_PER_HOUR || 60),
+  window_hours: Number(process.env.AUTO_REPLY_WINDOW_HOURS || 24),
+};
+
+// Profil agent (Dapur Agent AI) — nilai awal, ditimpa dari tabel agent_profile.
+const AGENT = {
+  agent_name: "iKiko",
+  role: "Customer Service iKaral — toko servis Apple di Palu",
+  greeting: "Hai Kak, {agent} siap bantu 😊",
+  tone: "santai-ramah",
+  language: "id",
+  use_emoji: "true",
+  max_sentences: "3",
+  customer_call: "Kak",
+  persona: "",
+  rules: "",
+  bans: "",
+  handoff_policy: "",
+  fallback: "Untuk hal itu akan kami cek dulu ya Kak, nanti tim kami konfirmasi ke Kakak. 🙏",
+  store_facts: `Nama toko: iKARAL — servis Apple & Android, sparepart & aksesoris (Palu & Manado/Tondano).\nJam buka: Senin–Sabtu 09.45–22.00 WITA, Minggu 10.45–21.45 WITA.\nOutlet/cabang resmi (satu-satunya yang sah):\n1. PALU 1 — Jl. H. Hayun, Besusu Barat (sebelah Upnormal Cafe) — WA 0812-8500-0239\n2. PALU 2 — Jl. Tadulako No.37 (depan Toko Sentral) — WA 0821-9111-1757\n3. MANADO — Jl. Sam Ratulangi — WA 0821-8886-6288\n4. TONDANO — Jl. Sam Ratulangi No.245, Kembuan, Luaan, Tondano Timur, Minahasa, Sulawesi Utara\nAdmin Pusat: +62-821-5995-1988\nTidak ada outlet/cabang lain selain daftar di atas.`,
+  hours_open: "09:45",
+  hours_close: "22:00",
+  allow_outside_hours: "false",
+  price_source: "manual",
+  source_pos_url: "https://pos.ikaral.id",
+  source_pos_key: "",
+  source_service_url: "https://service.ikaral.id/api/public/pricelist",
+  source_allow_categories: "",
+  source_block_apple_parts: "true",
+  price_cache_minutes: "30",
+  max_prices_in_prompt: "40",
+  knowledge_top_n: "3",
+};
+
+const POLL_MS = Number(process.env.AUTO_REPLY_POLL_MS || 20000);
+const MODEL = process.env.AUTO_REPLY_MODEL || "deepseek/deepseek-flash";
+const MAX_CONTEXT = Number(process.env.AUTO_REPLY_MAX_CONTEXT || 8);
+const MAX_PER_CYCLE = Number(process.env.AUTO_REPLY_MAX_PER_CYCLE || 3);
+
+const nowIso = () => new Date().toISOString();
+const log = (...a) => {
+  const line = `[${new Date().toISOString()}] ${a.join(" ")}`;
+  console.log(line);
+  try { fs.appendFileSync(LOG_FILE, line + "\n"); } catch {}
+};
+
+const db = new DatabaseSync(DB_PATH);
+db.exec("PRAGMA busy_timeout=15000;");
+db.exec("PRAGMA journal_mode=WAL;");
+db.exec("PRAGMA synchronous=NORMAL;");
+
+db.exec(`CREATE TABLE IF NOT EXISTS ig_autoreply_config (key TEXT PRIMARY KEY, value TEXT)`);
+db.exec(`CREATE TABLE IF NOT EXISTS ig_autoreply (
+  id TEXT PRIMARY KEY, conversation_id TEXT, in_message_id TEXT, customer TEXT,
+  incoming TEXT, draft TEXT, status TEXT, error TEXT, model TEXT, mode TEXT,
+  created_at TEXT, handled_at TEXT
+)`);
+db.exec(`CREATE TABLE IF NOT EXISTS agent_profile (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')`);
+db.exec(`CREATE TABLE IF NOT EXISTS agent_knowledge (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'text',
+  mime TEXT NOT NULL DEFAULT 'text/plain', size INTEGER NOT NULL DEFAULT 0,
+  content TEXT NOT NULL DEFAULT '', active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+)`);
+db.exec(`CREATE TABLE IF NOT EXISTS agent_price_items (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL DEFAULT 0,
+  category TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'manual',
+  active INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
+)`);
+db.exec(`CREATE TABLE IF NOT EXISTS agent_price_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '', fetched_at TEXT NOT NULL)`);
+
+let KNOWLEDGE = [];
+let PRICE_ITEMS = [];
+
+/** Baca ulang konfigurasi mesin + profil agent dari DB (diubah dari UI). */
+function refreshConfig() {
+  try {
+    const rows = db.prepare(`SELECT key, value FROM ig_autoreply_config`).all();
+    const o = {};
+    for (const r of rows) o[r.key] = r.value;
+    if (o.enabled !== undefined) CFG.enabled = o.enabled === "true";
+    if (o.mode) CFG.mode = o.mode === "send" ? "send" : "draft";
+    if (o.store_facts !== undefined && String(o.store_facts).trim()) CFG.store_facts = String(o.store_facts);
+    if (o.min_gap_sec) CFG.min_gap_sec = Number(o.min_gap_sec) || CFG.min_gap_sec;
+    if (o.max_per_hour) CFG.max_per_hour = Number(o.max_per_hour) || CFG.max_per_hour;
+    if (o.window_hours) CFG.window_hours = Number(o.window_hours) || CFG.window_hours;
+  } catch (e) {
+    log("WARN baca konfigurasi mesin:", String(e).slice(0, 120));
+  }
+  try {
+    const rows = db.prepare(`SELECT key, value FROM agent_profile`).all();
+    for (const r of rows) if (r.key in AGENT || r.key.startsWith("source_")) AGENT[r.key] = r.value;
+  } catch (e) {
+    log("WARN baca profil agent:", String(e).slice(0, 120));
+  }
+  try {
+    KNOWLEDGE = db.prepare(`SELECT name, content FROM agent_knowledge WHERE active = 1 ORDER BY created_at DESC`).all();
+  } catch {
+    KNOWLEDGE = [];
+  }
+  try {
+    PRICE_ITEMS = db.prepare(`SELECT name, price, category, source FROM agent_price_items WHERE active = 1`).all();
+  } catch {
+    PRICE_ITEMS = [];
+  }
+}
+
+/* ───────────────────────── Pengetahuan & harga (bantu prompt) ───────────── */
+
+const STOPWORDS = new Set(["kak", "halo", "hallo", "hai", "saya", "mau", "untuk", "yang", "berapa", "ganti", "bisa", "tidak", "dengan", "harga", "ini", "itu", "dan", "atau", "ada", "kalo", "kalau", "nya", "min"]);
+function keywords(text) {
+  return String(text || "")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 3 && !STOPWORDS.has(w))
+    .slice(0, 4);
+}
+
+function selectKnowledge(message) {
+  if (!KNOWLEDGE.length) return "";
+  const words = keywords(message);
+  const top = Math.max(1, Number(AGENT.knowledge_top_n) || 3);
+  const scored = KNOWLEDGE.map((k) => {
+    const hay = `${k.name} ${k.content}`.toLowerCase();
+    let s = 0;
+    for (const w of words) if (hay.includes(w)) s += 2;
+    return { k, s };
+  }).sort((a, b) => b.s - a.s);
+  return scored.slice(0, top).map(({ k }) => `### ${k.name}\n${String(k.content).slice(0, 1800)}`).join("\n\n");
+}
+
+function parsePrice(v) {
+  const s = String(v ?? "").trim();
+  if (!s) return 0;
+  if (/^\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?$/.test(s)) {
+    const cleaned = s.replace(/([.,])(\d{3})(?=([.,]|$))/g, "$2");
+    return Number(cleaned.split(/[.,]/)[0]) || 0;
+  }
+  if (/^\d+[.,]\d{1,2}$/.test(s)) return Math.round(Number(s.replace(",", ".")));
+  const d = s.replace(/[^0-9]/g, "");
+  return d ? Number(d) : 0;
+}
+
+function categoryOf(o) {
+  const k = o.kategori ?? o.kategoriNama ?? o.category;
+  if (k && typeof k === "object") return String(k.nama ?? k.name ?? "");
+  if (String(k ?? "")) return String(k);
+  const sub = o.subKategori;
+  if (sub && typeof sub === "object") {
+    const kat = sub.kategori;
+    if (kat && typeof kat === "object") return String(kat.nama ?? "");
+  }
+  return "";
+}
+
+/** service.ikaral.id tidak punya field nama tunggal: rangkai dari relasi. */
+function composedName(o) {
+  const model = o.modelHP && typeof o.modelHP === "object" ? String(o.modelHP.nama ?? "") : "";
+  const sub = o.subKategori && typeof o.subKategori === "object" ? o.subKategori : null;
+  const kat = sub && sub.kategori && typeof sub.kategori === "object" ? String(sub.kategori.nama ?? "") : "";
+  const subNama = sub ? String(sub.nama ?? "") : "";
+  return [model, kat, subNama].filter(Boolean).join(" ").trim();
+}
+
+function normalizeItems(raw) {
+  const dig = (v) => {
+    if (Array.isArray(v)) return v;
+    if (v && typeof v === "object") {
+      for (const key of ["data", "items", "rows", "result", "harga", "barang", "jasa"]) {
+        const got = dig(v[key]);
+        if (got) return got;
+      }
+    }
+    return null;
+  };
+  const arr = dig(raw) || [];
+  const out = [];
+  for (const it of arr) {
+    if (!it || typeof it !== "object") continue;
+    const name = (String(it.namaBarang ?? it.nama_barang ?? it.nama ?? it.name ?? it.namaJasa ?? it.layanan ?? it.jenis ?? "").trim()) || composedName(it);
+    const price = parsePrice(it.hargaJual ?? it.harga_jual ?? it.harga ?? it.price ?? it.hargaMulai ?? 0);
+    if (name) out.push({ name, price, category: categoryOf(it) });
+  }
+  return out;
+}
+
+const APPLE_PART_RE = /(apple\s*part|part\s*apple|batt(rey|ery)?\s*(iphone|ipad|laptop|apple)|battre*y\s*apple|back\s*glass|housing|fullset\s*iph|cs\/)/i;
+function applyFilters(items) {
+  const allow = String(AGENT.source_allow_categories || "").split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+  const block = String(AGENT.source_block_apple_parts || "true") === "true";
+  return items.filter((it) => {
+    const cat = String(it.category || "").toUpperCase();
+    if (block && APPLE_PART_RE.test(cat || it.name)) return false;
+    if (allow.length) {
+      const hay = `${cat} ${String(it.name).toUpperCase()}`;
+      return allow.some((a) => hay.includes(a));
+    }
+    return true;
+  });
+}
+
+async function posFetch(q) {
+  const key = String(AGENT.source_pos_key || "").trim();
+  const base = String(AGENT.source_pos_url || "https://pos.ikaral.id").replace(/\/+$/, "");
+  const url = key
+    ? `${base}/api/v1/internal/harga?limit=60&offset=0${q ? `&query=${encodeURIComponent(q)}` : ""}`
+    : `${base}/api/public/harga?${q ? `search=${encodeURIComponent(q)}` : "limit=60"}`;
+  const headers = { Accept: "application/json" };
+  if (key) { headers["x-api-key"] = key; headers["Authorization"] = `ApiKey ${key}`; }
+  const res = await fetch(url, { headers, signal: AbortSignal.timeout(20000) });
+  if (!res.ok) throw new Error(`pos HTTP ${res.status}`);
+  return applyFilters(normalizeItems(JSON.parse(await res.text())));
+}
+
+function cacheGet(key) {
+  try {
+    const r = db.prepare(`SELECT value, fetched_at FROM agent_price_cache WHERE key = ?`).get(key);
+    if (!r) return null;
+    const age = Date.now() - new Date(r.fetched_at).getTime();
+    if (age > Math.max(1, Number(AGENT.price_cache_minutes) || 30) * 60000) return null;
+    return JSON.parse(r.value);
+  } catch {
+    return null;
+  }
+}
+function cacheSet(key, val) {
+  try {
+    db.prepare(`INSERT INTO agent_price_cache (key,value,fetched_at) VALUES (?,?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value, fetched_at=excluded.fetched_at`)
+      .run(key, JSON.stringify(val).slice(0, 400000), nowIso());
+  } catch { /* abaikan */ }
+}
+
+function relevantPrices(items, message) {
+  const max = Math.max(5, Number(AGENT.max_prices_in_prompt) || 40);
+  const msg = String(message || "").toLowerCase();
+  const words = keywords(message);
+  const scored = items.map((it) => {
+    const hay = `${it.name} ${it.category}`.toLowerCase();
+    let s = 0;
+    for (const w of words) if (hay.includes(w)) s += 3;
+    if (/lcd|layar/.test(msg) && /lcd|layar/.test(hay)) s += 2;
+    if (/baterai|battery|batrey|batre/.test(msg) && /baterai|battery|batrey|batre/.test(hay)) s += 2;
+    if (/kamera|camera/.test(msg) && /kamera|camera/.test(hay)) s += 2;
+    return { it, s };
+  }).sort((a, b) => b.s - a.s);
+  const top = scored.filter((x) => x.s > 0).slice(0, max).map((x) => x.it);
+  return top.length ? top : items.slice(0, Math.min(max, 15));
+}
+
+async function priceText(message) {
+  const parts = [];
+  const source = String(AGENT.price_source || "manual");
+  const manual = PRICE_ITEMS.filter((i) => i.source === "manual");
+  if (manual.length) parts.push(manual.map((i) => `- ${i.name} — Rp${Number(i.price).toLocaleString("id-ID")}`).join("\n"));
+
+  if (source === "pos" || source === "both") {
+    const k = `src_pos_${String(AGENT.source_pos_key || "").trim() ? "key" : "pub"}`;
+    let pool = cacheGet(k);
+    if (!pool || !pool.length) {
+      const probes = keywords(message);
+      const list = probes.length ? probes : ["lcd", "baterai", "kamera"];
+      const acc = [];
+      for (const p of list.slice(0, 3)) {
+        try { acc.push(...(await posFetch(p))); } catch { /* lanjut */ }
+      }
+      const seen = new Set();
+      pool = acc.filter((i) => (seen.has(i.name) ? false : (seen.add(i.name), true)));
+      if (pool.length) cacheSet(k, pool.slice(0, 1500));
+    }
+    if (pool && pool.length) parts.push(relevantPrices(pool, message).map((i) => `- ${i.name} — Rp${i.price.toLocaleString("id-ID")}`).join("\n"));
+  }
+
+  if (source === "service" || source === "both") {
+    let items = cacheGet("src_service");
+    if (!items || !items.length) {
+      try {
+        const base = String(AGENT.source_service_url || "").trim();
+        const res = await fetch(base, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(20000) });
+        if (res.ok) {
+          items = normalizeItems(JSON.parse(await res.text()));
+          if (items.length) cacheSet("src_service", items.slice(0, 4000));
+        }
+      } catch { /* abaikan */ }
+    }
+    if (items && items.length) parts.push(relevantPrices(items, message).map((i) => `- ${i.name} — Rp${i.price.toLocaleString("id-ID")}`).join("\n"));
+  }
+
+  return parts.join("\n");
+}
+
+/* ─────────────────────────────── Prompt ─────────────────────────────────── */
+
+const TONE_MAP = {
+  "santai-ramah": "Bahasa Indonesia santai, hangat, ramah",
+  profesional: "Bahasa Indonesia profesional, jelas, dan ringkas",
+  formal: "Bahasa Indonesia formal dan sopan",
+};
+
+function buildPrompt(customer, history, prices, knowledge) {
+  const list = history.map((h) => `[${h.direction === "in" ? "PELANGGAN" : "KAMI"}] ${h.body || "[media]"}`).join("\n");
+  const rules = String(AGENT.rules || "").split("\n").map((s) => s.trim()).filter(Boolean);
+  const bans = String(AGENT.bans || "").split("\n").map((s) => s.trim()).filter(Boolean);
+  const facts = String(AGENT.store_facts || CFG.store_facts || "").trim();
+  return `Kamu adalah "${AGENT.agent_name}", ${AGENT.role}.
+Balas pesan DIRECT MESSAGE INSTAGRAM dari pelanggan.
+Panggil pelanggan dengan sebutan "${AGENT.customer_call}".
+
+KEPRIBADIAN: ${AGENT.persona || "(tidak diisi)"}
+GAYA BAHASA: ${TONE_MAP[AGENT.tone] || TONE_MAP["santai-ramah"]}${String(AGENT.use_emoji) === "true" ? ", boleh 1 emoji" : ", TANPA emoji"}.
+PANJANG: maksimal ${AGENT.max_sentences} kalimat.
+
+ATURAN WAJIB:
+${rules.map((r) => `- ${r}`).join("\n") || "- (tidak diisi)"}
+
+LARANGAN:
+${bans.map((r) => `- ${r}`).join("\n") || "- (tidak diisi)"}
+
+KEBIJAKAN ALIH KE MANUSIA:
+${AGENT.handoff_policy || "-"}
+
+FAKTA TOKO (satu-satunya kebenaran soal alamat/outlet/jam — JANGAN mengarang):
+${facts || "(belum tersedia — jangan menjawab soal lokasi/jam; arahkan akan dicek tim)"}
+
+DAFTAR HARGA (sebut angka HANYA jika persis ada di sini):
+${prices.trim() || "(belum tersedia — jangan sebut angka apa pun; minta detail lalu bilang teknisi cek)"}
+
+PENGETAHUAN TAMBAHAN (dokumen yang diunggah owner; pakai kalau relevan):
+${knowledge.trim() || "(tidak ada)"}
+
+RIWAYAT PERCAKAPAN TERAKHIR:
+${list || "(belum ada)"}
+
+Kalau tidak bisa dipastikan, gunakan kalimat aman: "${AGENT.fallback}"
+Balas HANYA isi pesannya (tanpa tanda kutip/label). Kalau harus dialihkan ke manusia, balas PERSIS: HANDOFF
+
+Sekarang tulis balasan chat untuk pesan terakhir pelanggan:`;
+}
+
+/* ─────────────────────────────── Model & kirim ──────────────────────────── */
+
+function callModel(prompt) {
+  return new Promise((resolve) => {
+    execFile(
+      "openclaw",
+      ["infer", "model", "run", "--json", "--model", MODEL, "--prompt", prompt],
+      { timeout: 180000, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        if (err) return resolve({ ok: false, error: String(err.message || err).slice(0, 200) });
+        try {
+          const j = JSON.parse(stdout);
+          const outs = j.outputs || j.output || [];
+          const text = String(outs?.[0]?.text ?? j.text ?? "").trim();
+          if (!text) return resolve({ ok: false, error: "output model kosong" });
+          return resolve({ ok: true, text });
+        } catch {
+          return resolve({ ok: false, error: `parse JSON gagal: ${String(stderr).slice(0, 120)}` });
+        }
+      }
+    );
+  });
+}
+
+function sendIg(recipientId, text) {
+  if (!IG_TOKEN) return Promise.resolve({ ok: false, error: "IG token kosong" });
+  return fetch(`${IG_API}/me/messages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ recipient: { id: recipientId }, message: { text }, access_token: IG_TOKEN }),
+    signal: AbortSignal.timeout(30000),
+  })
+    .then(async (r) => {
+      const body = await r.text();
+      return r.ok ? { ok: true } : { ok: false, error: `${r.status} ${body.slice(0, 200)}` };
+    })
+    .catch((e) => ({ ok: false, error: String(e).slice(0, 200) }));
+}
+
+function putRow(inMsg, { draft = "", status, error = "" }) {
+  db.prepare(`INSERT OR REPLACE INTO ig_autoreply
+    (id,conversation_id,in_message_id,customer,incoming,draft,status,error,model,mode,created_at,handled_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(`ar_${inMsg.id}`, inMsg.conversation_id, inMsg.id, inMsg.customer_name, inMsg.body || "[media]",
+      draft, status, error, MODEL, CFG.mode, inMsg.created_at, nowIso());
+}
+
+function baseline() {
+  const n = db.prepare(`SELECT COUNT(*) c FROM ig_autoreply`).get().c;
+  if (n > 0) return false;
+  const rows = db.prepare(`SELECT id, conversation_id, created_at, body FROM messages
+      WHERE direction='in' AND conversation_id LIKE 'igconv_%'`).all();
+  const ins = db.prepare(`INSERT OR REPLACE INTO ig_autoreply
+    (id,conversation_id,in_message_id,customer,incoming,draft,status,error,model,mode,created_at,handled_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
+  for (const r of rows) ins.run(`ar_${r.id}`, r.conversation_id, r.id, "", r.body || "",
+    "", "baseline", "run pertama — tidak dibalas", MODEL, CFG.mode, r.created_at, nowIso());
+  log(`BASELINE: ${rows.length} pesan lama ditandai (tidak akan dibalas).`);
+  return true;
+}
+
+/** Di luar jam buka? (format HH:MM) */
+function outsideHours() {
+  try {
+    const [oh, om] = String(AGENT.hours_open || "00:00").split(":").map(Number);
+    const [ch, cm] = String(AGENT.hours_close || "23:59").split(":").map(Number);
+    const now = new Date();
+    // pakai waktu WITA (UTC+8) untuk Palu
+    const local = new Date(now.getTime() + 8 * 3600_000);
+    const cur = local.getUTCHours() * 60 + local.getUTCMinutes();
+    const open = (oh || 0) * 60 + (om || 0);
+    const close = (ch || 23) * 60 + (cm || 59);
+    if (open <= close) return cur < open || cur > close;
+    return cur < open && cur > close; // jam lintas tengah malam
+  } catch {
+    return false;
+  }
+}
+
+const COMPLAIN_RE =
+  /(komplain|kecewa|penipu|scam|refund|uang\s+kembali|tipu|marah|polisi|curang|cacat|belum\s+selesai|lama\s+sekali|garansi\s+(tidak|tak|gak|ndak))/i;
+
+async function cycle() {
+  const sinceHour = new Date(Date.now() - 3600_000).toISOString();
+  const handledThisHour = db.prepare(`SELECT COUNT(*) c FROM ig_autoreply
+      WHERE status IN ('sent','draft') AND handled_at >= ?`).get(sinceHour).c;
+
+  const candidates = db.prepare(`
+      SELECT m.id, m.conversation_id, m.body, m.created_at, m.rowid AS rid,
+             c.name AS customer_name, c.wa AS customer_wa,
+             d.ai_paused AS ai_paused, conv.handoff AS handoff
+      FROM messages m
+      JOIN conversations conv ON conv.id = m.conversation_id
+      JOIN customers c ON c.id = conv.customer_id
+      LEFT JOIN devices d ON d.id = conv.device_id
+      WHERE m.direction = 'in' AND m.conversation_id LIKE 'igconv_%'
+        AND m.id NOT IN (SELECT in_message_id FROM ig_autoreply)
+      ORDER BY m.created_at ASC, m.rowid ASC
+      LIMIT 20`).all();
+
+  let done = 0;
+  for (const cand of candidates) {
+    if (done >= MAX_PER_CYCLE) break;
+
+    const newer = db.prepare(`SELECT COUNT(*) c FROM messages
+        WHERE conversation_id = ? AND direction='in' AND rowid > ?`).get(cand.conversation_id, cand.rid).c;
+    if (newer > 0) { putRow(cand, { status: "superseded", error: "ada pesan lebih baru" }); continue; }
+
+    if (Number(cand.ai_paused) === 1 || Number(cand.handoff) === 1) {
+      putRow(cand, { status: "skipped_handoff", error: "percakapan/dev AI di-pause" }); continue;
+    }
+    const ageH = (Date.now() - new Date(cand.created_at).getTime()) / 3600_000;
+    if (ageH > CFG.window_hours) { putRow(cand, { status: "skipped_window", error: `di luar window ${CFG.window_hours} jam (Meta)` }); continue; }
+    if (COMPLAIN_RE.test(String(cand.body || ""))) { putRow(cand, { status: "skipped_handoff", error: "keyword komplain → manusia" }); continue; }
+
+    const last = db.prepare(`SELECT MAX(handled_at) t FROM ig_autoreply
+        WHERE conversation_id = ? AND status IN ('sent','sent_manual','draft')`).get(cand.conversation_id).t;
+    if (last && Date.now() - new Date(last).getTime() < CFG.min_gap_sec * 1000) {
+      putRow(cand, { status: "skipped_gap", error: "baru saja dibalas" }); continue;
+    }
+    if (handledThisHour + done >= CFG.max_per_hour) { log("cap per jam tercapai, tunda siklus ini"); break; }
+
+    const history = db.prepare(`SELECT direction, body FROM messages
+        WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, MAX_CONTEXT).reverse();
+
+    log(`AI → conv ${cand.conversation_id} @${cand.customer_name}: "${String(cand.body || "").slice(0, 60)}"`);
+    const prices = await priceText(String(cand.body || ""));
+    const knowledge = selectKnowledge(String(cand.body || ""));
+    const res = await callModel(buildPrompt(cand.customer_name, history, prices, knowledge));
+    done++;
+
+    if (!res.ok) { putRow(cand, { status: "error", error: res.error }); log(`   ERR AI: ${res.error}`); continue; }
+    const draft = res.text.replace(/^["'`]+|["'`]+$/g, "").trim();
+    if (!draft || /^HANDOFF\b/i.test(draft)) {
+      putRow(cand, { status: "skipped_handoff", error: `model pilih HANDOFF: ${draft.slice(0, 60)}` });
+      log("   → HANDOFF (tidak dibalas)");
+      continue;
+    }
+
+    const guard = factGuard(draft);
+    if (guard) {
+      putRow(cand, { draft, status: "skipped_handoff", error: guard });
+      log(`   → HANDOFF (${guard})`);
+      continue;
+    }
+
+    const canSend = CFG.mode === "send" && (String(AGENT.allow_outside_hours) === "true" || !outsideHours());
+    if (!canSend) {
+      putRow(cand, { draft, status: "draft" });
+      log(`   → DRAFT: ${draft.slice(0, 120)}${CFG.mode === "send" ? " (di luar jam buka)" : ""}`);
+      continue;
+    }
+
+    const sent = await sendIg(String(cand.customer_wa || ""), draft);
+    if (sent.ok) {
+      const ts = nowIso();
+      const mid = `msg_igauto_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      db.prepare(`INSERT INTO messages (id,conversation_id,direction,body,sender,kind,created_at,agent_id,device_id)
+                  VALUES (?,?,'out',?,?,'text',?,NULL,?)`)
+        .run(mid, cand.conversation_id, draft, OUR_USERNAME, ts, IG_DEVICE_ID);
+      db.prepare(`UPDATE conversations SET last_message=?, last_message_at=?, unread=0, status='replied' WHERE id=?`)
+        .run(draft.slice(0, 200), ts, cand.conversation_id);
+      putRow(cand, { draft, status: "sent" });
+      log(`   → TERKIRIM: ${draft.slice(0, 120)}`);
+    } else {
+      putRow(cand, { status: "error", error: sent.error });
+      log(`   ERR kirim: ${sent.error}`);
+    }
+  }
+  return done;
+}
+
+async function main() {
+  log(`autoreply start | model=${MODEL} poll=${POLL_MS}ms device=${IG_DEVICE_ID}`);
+  refreshConfig();
+  log(`konfigurasi awal: enabled=${CFG.enabled} mode=${CFG.mode} agent=${AGENT.agent_name} pengetahuan=${KNOWLEDGE.length} harga=${PRICE_ITEMS.length} sumber=${AGENT.price_source}`);
+  baseline();
+  let lastState = "";
+  for (;;) {
+    refreshConfig();
+    const state = `enabled=${CFG.enabled} mode=${CFG.mode} sumber=${AGENT.price_source}`;
+    if (state !== lastState) { log(`konfigurasi berubah → ${state}`); lastState = state; }
+    if (CFG.enabled) {
+      if (CFG.mode === "send" && !IG_TOKEN) log("ERR: mode=send tapi IG token kosong — balasan tidak akan terkirim.");
+      else {
+        try { await cycle(); } catch (e) { log("ERR cycle:", String(e).slice(0, 300)); }
+      }
+    }
+    await new Promise((r) => setTimeout(r, POLL_MS));
+  }
+}
+
+main();

@@ -1,0 +1,18 @@
+[Unit]
+Description=iKARAL Marketing WA Agent (produksi, VPS 76)
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/marketing-ikaral
+EnvironmentFile=/opt/marketing-ikaral/.env
+Environment=NODE_ENV=production
+Environment=PORT=3210
+Environment=HOSTNAME=127.0.0.1
+Environment=IKARAL_DATA_DIR=/opt/marketing-ikaral/.data
+ExecStart=/usr/bin/node /opt/marketing-ikaral/.next/standalone/server.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

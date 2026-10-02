@@ -1,0 +1,168 @@
+@import "tailwindcss";
+
+@theme {
+  --font-heading: "Plus Jakarta Sans", "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-body: "Inter", ui-sans-serif, system-ui, sans-serif;
+
+  /* Theme tokens (resolved by :root / .dark below) */
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-text: var(--text);
+  --color-text-soft: var(--text-soft);
+  --color-text-muted: var(--text-muted);
+  --color-overlay: var(--overlay);
+
+  --color-primary: #ff6a00;
+  --color-primary-hover: #e55f00;
+  --color-primary-soft: rgba(255, 106, 0, 0.12);
+  --color-icon-button: #ff6a00;
+  --color-icon-button-hover: #e55f00;
+
+  --color-success: #16a34a;
+  --color-warning: #f59e0b;
+  --color-danger: #ef4444;
+  --color-info: #3b82f6;
+  --color-purple: #8b5cf6;
+
+  --radius-card: 12px;
+  --radius-control: 8px;
+
+  --shadow-card: var(--shadow-card-value);
+  --shadow-pop: var(--shadow-pop-value);
+}
+
+:root {
+  /* Warm daylight palette: high contrast without a stark white canvas. */
+  --bg: #fffaf3;
+  --surface: #ffffff;
+  --surface-2: #f8f1e8;
+  --border: #eadfd3;
+  --border-strong: #d8c8b8;
+  --text: #29231f;
+  --text-soft: #62564e;
+  --text-muted: #81736a;
+  --overlay: rgba(41, 35, 31, 0.58);
+  --shadow-card-value: 0 1px 3px rgba(75, 52, 35, 0.08), 0 4px 12px rgba(75, 52, 35, 0.05);
+  --shadow-pop-value: 0 12px 30px rgba(75, 52, 35, 0.16);
+  color-scheme: light;
+}
+
+.dark {
+  --bg: #0c0c10;
+  --surface: #14141a;
+  --surface-2: #1b1b23;
+  --border: #262630;
+  --border-strong: #33333f;
+  --text: #f5f5f7;
+  --text-soft: #a1a1aa;
+  --text-muted: #92929d;
+  --overlay: rgba(0, 0, 0, 0.72);
+  --color-icon-button: #f97316;
+  --color-icon-button-hover: #fb923c;
+  --shadow-card-value: 0 4px 16px rgba(0, 0, 0, 0.35);
+  --shadow-pop-value: 0 12px 32px rgba(0, 0, 0, 0.55);
+  color-scheme: dark;
+}
+
+* {
+  border-color: var(--border);
+}
+
+html,
+body {
+  height: 100%;
+  min-height: 100%;
+  background: var(--bg);
+}
+
+body {
+  color: var(--text);
+  font-family: var(--font-body);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+/* Shared treatment for compact icon-only controls: a strong surface keeps
+   white Lucide icons readable in both daylight and dark themes. */
+.icon-button {
+  background: var(--color-icon-button);
+  color: #ffffff;
+  transition: background-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+
+.icon-button:hover {
+  background: var(--color-icon-button-hover);
+  color: #ffffff;
+}
+
+.icon-button:active {
+  transform: scale(0.98);
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font-family: var(--font-heading);
+  letter-spacing: -0.01em;
+}
+
+::selection {
+  background: var(--color-primary);
+  color: #ffffff;
+}
+
+/* Scrollbar */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 8px;
+  border: 2px solid var(--bg);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes popIn {
+  from {
+    opacity: 0;
+    transform: scale(0.98) translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.2s ease both;
+}
+.animate-pop-in {
+  animation: popIn 0.18s ease both;
+}

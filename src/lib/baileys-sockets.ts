@@ -1,0 +1,2580 @@
+import path from "node:path";
+import { WA_SESSIONS_DIR } from "./runtime-paths";
+import { getDb } from "./db";
+import {
+  callChat,
+  callVision,
+  providerModels,
+  type AiProviderId,
+  type ChatHistoryItem,
+  type VisionImage,
+} from "./ai";
+import {
+  cacheQr,
+  clearQr,
+  clearSession,
+  logConnection,
+  setDeviceStatus,
+} from "./wa";
+import { monitorEvent } from "./monitor";
+import { emitRiskEvents } from "./detect-risk";
+import { rankProducts } from "./fuzzy";
+import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
+import { searchKnowledge } from "./web-search";
+import { saveIncomingMessageMedia } from "./message-media";
+import { getAgentDataAccess, getAgentProductScope, productIsInAgentScope, type AgentProductScope } from "./agent-api";
+
+// Dynamic import to keep Baileys out of the client bundle (server only).
+let baileysPromise: Promise<typeof import("@whiskeysockets/baileys")> | null = null;
+function loadBaileys() {
+  if (!baileysPromise) {
+    baileysPromise = import("@whiskeysockets/baileys");
+  }
+  return baileysPromise;
+}
+
+type Socket = import("@whiskeysockets/baileys").WASocket | null;
+
+// Registry global (23 Sep 2026): SATU instance untuk SELURUH proses.
+// Next.js mengkompilasi modul ini ke 2 chunk (instrumentation + route handler),
+// sehingga tanpa globalThis ada 2 registry terpisah -> 2 socket untuk device yang
+// sama -> konflik 440 (connectionReplaced) tanpa henti (loop tiap ~4 detik).
+// Semua state socket WAJIB lewat globalThis agar lintas chunk berbagi 1 registry.
+const waGlobal = globalThis as unknown as {
+  __waSockets?: Map<string, Socket>;
+  __waConnecting?: Set<string>;
+  __waReconnectAttempts?: Map<string, number>;
+};
+const sockets: Map<string, Socket> =
+  waGlobal.__waSockets ?? (waGlobal.__waSockets = new Map());
+
+/**
+ * 31 Agu 2026: normalisasi nama pengirim WA.
+ * Nama sampah (kosong, ".", tanda baca saja, <2 huruf) → "" agar dipakai
+ * fallback "Pelanggan <nomor>".
+ */
+function normalizeName(raw: string): string {
+  const t = String(raw || "").trim();
+  if (!t || t.length < 2) return "";
+  if (/^[.()\-_,:;'"\s]+$/.test(t)) return "";
+  return t.slice(0, 80);
+}
+
+// Guard anti-race: cegah dua startQrSession() berjalan concurrent utk device sama
+// (watchdog memanggil setiap 60 detik).
+const connecting: Set<string> =
+  waGlobal.__waConnecting ?? (waGlobal.__waConnecting = new Set());
+
+// Hitung percobaan reconnect berturut-turut per device (backoff + batas aman).
+// Reset saat QR muncul / koneksi open.
+const reconnectAttempts: Map<string, number> =
+  waGlobal.__waReconnectAttempts ?? (waGlobal.__waReconnectAttempts = new Map());
+const MAX_RECONNECT_ATTEMPTS = 20;
+
+export async function startQrSession(deviceId: string): Promise<string | null> {
+  const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = await loadBaileys();
+
+  // Reuse an active socket if already connected.
+  const existing = sockets.get(deviceId);
+  if (existing) return null;
+  if (connecting.has(deviceId)) return null;
+  connecting.add(deviceId);
+  try {
+
+  const authDir = path.join(WA_SESSIONS_DIR, deviceId);
+  const auth = await useMultiFileAuthState(authDir);
+  // The auth state persists to disk automatically (persist session between restarts).
+  // NOTE (21 Agu 2026): override version [2,3000,1017530657] DIHAPUS — server WA
+  // menolak version override tsb (Connection Failure di noise-handler).
+  // Pakai default version Baileys 6.7.24 (terbukti QR muncul <2 detik).
+  const sock = makeWASocket({
+    auth: auth.state,
+    printQRInTerminal: false,
+    // 21 Agu 2026: retry decrypt + toleransi untuk pesan masuk yang kuncinya
+    // belum tersedia (perbaiki "failed to decrypt message").
+    retryRequestDelayMs: 1500,
+    maxMsgRetryCount: 10,
+    // 22 Agu 2026: kurangi beban reconnect (histori sync tidak dipakai sistem).
+    syncFullHistory: false,
+  });
+  sockets.set(deviceId, sock as unknown as Socket);
+
+  sock.ev.on("creds.update", auth.saveCreds);
+
+  sock.ev.on("connection.update", async (update) => {
+    const { connection, lastDisconnect, qr } = update;
+    if (qr) {
+      const { default: QRCode } = await import("qrcode");
+      const dataUrl = await QRCode.toDataURL(qr, { margin: 1, width: 320 });
+      cacheQr(deviceId, dataUrl, sock);
+      reconnectAttempts.delete(deviceId);
+      setDeviceStatus(deviceId, "connecting", false);
+      logConnection(deviceId, "qr", "QR tampil, menunggu scan");
+    }
+    if (connection === "open") {
+      clearQr(deviceId);
+      reconnectAttempts.delete(deviceId);
+      setDeviceStatus(deviceId, "connected", true);
+      logConnection(deviceId, "connect", "QR session connected");
+    }
+    if (connection === "close") {
+      clearQr(deviceId);
+      const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } })?.output?.statusCode;
+      if (statusCode === DisconnectReason.loggedOut) {
+        // Logout permanen — kredensial tidak berlaku lagi. Hapus socket DAN file
+        // sesi supaya percobaan berikutnya menghasilkan QR BARU, bukan loop 401
+        // tanpa akhir (bug "susah terhubung" 22 Agu 2026).
+        sockets.delete(deviceId);
+        reconnectAttempts.delete(deviceId);
+        setDeviceStatus(deviceId, "disconnected", false);
+        try {
+          await clearSession(deviceId);
+        } catch {
+          /* ignore */
+        }
+        logConnection(deviceId, "disconnect", "logged out — sesi dibersihkan, QR baru siap discan");
+      } else if (statusCode === DisconnectReason.connectionReplaced) {
+        // 440 conflict "replaced" = ada client lain memakai kredensial sesi yang
+        // sama (atau socket ganda). Retry 3 detik hanya membuat loop abadi (saling
+        // tendang) & berisiko ban nomor. Hentikan socket, set disconnected +
+        // paired=0, dan serahkan ke pemeriksaan manual (JANGAN auto-reconnect).
+        sockets.delete(deviceId);
+        reconnectAttempts.delete(deviceId);
+        setDeviceStatus(deviceId, "disconnected", false);
+        logConnection(deviceId, "disconnect", "conflict 440 (replaced) — socket dimatikan, tidak auto-reconnect (perlu pemeriksaan)");
+      } else {
+        // Putus sementara ATAU 515 restart-required (langkah WAJIB setelah pairing
+        // QR sukses: WhatsApp meminta koneksi dibuat ulang untuk menyelesaikan
+        // pairing). Baileys TIDAK auto-reconnect — socket mati harus dibuang dari
+        // map lalu dibuat ulang. Tanpa ini koneksi macet selamanya di "connecting"
+        // (bug utama 22 Agu 2026: pairing sukses tapi tidak pernah connected).
+        sockets.delete(deviceId);
+        setDeviceStatus(deviceId, "connecting", false);
+        const attempts = (reconnectAttempts.get(deviceId) ?? 0) + 1;
+        reconnectAttempts.set(deviceId, attempts);
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired;
+        if (attempts > MAX_RECONNECT_ATTEMPTS) {
+          // Menyerah setelah 20 percobaan berturut-turut — serahkan ke UI/watchdog.
+          reconnectAttempts.delete(deviceId);
+          setDeviceStatus(deviceId, "disconnected", false);
+          logConnection(deviceId, "disconnect", `closed (${statusCode ?? "unknown"}) — auto-reconnect berhenti setelah ${MAX_RECONNECT_ATTEMPTS} percobaan`);
+          return;
+        }
+        // 515: sambung ulang segera (pairing baru saja selesai).
+        // Kode lain (network/503/dll): backoff 3 detik × percobaan, maksimal 30 detik.
+        const delay = isRestartRequired ? 1000 : Math.min(3000 * attempts, 30000);
+        logConnection(deviceId, "disconnect", `closed (${statusCode ?? "unknown"}) — buat ulang koneksi dalam ${Math.round(delay / 1000)}s (percobaan ${attempts})`);
+        setTimeout(() => {
+          startQrSession(deviceId).catch(() => {});
+        }, delay);
+      }
+    }
+  });
+
+  sock.ev.on("messages.upsert", async (m) => {
+    for (const msg of m.messages) {
+      const raw = msg as {
+        key?: { fromMe?: boolean; remoteJid?: string; remoteJidAlt?: string };
+        message?: unknown;
+        pushName?: string;
+      };
+      const key = raw.key ?? {};
+      const content = raw.message;
+      if (!key.remoteJid || key.fromMe || !content) continue;
+
+      // 21 Agu 2026: deteksi noise WAJIB pakai jid ASLI (key.remoteJid) —
+      // status broadcast punya remoteJidAlt berisi nomor kontak, jadi kalau
+      // deteksi pakai alt, status tetap lolos (bug: pesan status kontak masuk inbox).
+      const rawJid = String(key.remoteJid);
+      if (
+        rawJid.endsWith("@broadcast") ||
+        rawJid.endsWith("@newsletter") ||
+        rawJid.endsWith("@g.us")
+      )
+        continue;
+
+      // Pesan modern kadang dikirim dengan jid @lid — pakai remoteJidAlt
+      // (nomor PN asli) kalau tersedia.
+      const jid = String(key.remoteJidAlt || key.remoteJid);
+
+      // Decrypt gagal / jenis pesan tak dikenal → jangan dianggap chat & jangan dibalas.
+      // 29 Agu 2026: media (foto/audio/video/dokumen/lokasi) TIDAK di-drop lagi —
+      // diteruskan sebagai pesan deskriptif agar AI bisa merespon (foto → vision).
+      const info = describeMessage(content);
+      if (!info) continue;
+      const body = info.body;
+
+      const wa = jid.split("@")[0];
+      const phone = wa.startsWith("62") ? `0${wa.slice(2)}` : wa;
+      const now = new Date().toISOString();
+      // Nama pengirim WAJIB: pushName dari WA, fallback "Anda" utk pesan ke diri
+      // sendiri, fallback terakhir nomor. Nama sampah ("." dll) di-normalisasi (31 Agu 2026).
+      const pushName = (raw.pushName || "").trim();
+      const ownWa = getOwnWaId(sock);
+      const cleanName = normalizeName(pushName);
+      const name = cleanName || (wa === ownWa ? "Anda" : `Pelanggan ${phone}`);
+
+      // Persist inbound message into the conversation system (best effort).
+      try {
+        const db = getDb();
+
+        // Dedup: pesan 'in' dari sender yang sama dalam 8 detik terakhir → skip
+        // (hindari duplikat saat retry decrypt sukses mengirim ulang pesan).
+        const dup = db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM messages WHERE direction = 'in' AND sender = ? AND created_at > ?`
+          )
+          .get(wa, new Date(Date.now() - 8000).toISOString()) as { c: number };
+        if (dup.c > 0) continue;
+
+        let customer = db.prepare(`SELECT * FROM customers WHERE wa = ?`).get(wa) as
+          | Record<string, unknown>
+          | undefined;
+        if (!customer) {
+          // CRM otomatis (31 Agu 2026): customer baru dicatat SEKALIGUS dengan
+          // nomor WA asal (device_id) & stage awal 'baru'.
+          const cid = `cus_${Math.random().toString(36).slice(2, 10)}`;
+          db.prepare(
+            `INSERT INTO customers (id, name, phone, wa, email, tag, source, total_spent, order_count, last_activity, created_at, device_id, stage)
+             VALUES (?, ?, ?, ?, NULL, NULL, 'chat', 0, 0, ?, ?, ?, 'baru')`
+          ).run(cid, name, phone, wa, now, now, deviceId);
+          customer = db.prepare(`SELECT * FROM customers WHERE wa = ?`).get(wa) as Record<string, unknown>;
+        } else {
+          // Backfill nomor asal kalau customer lama belum tercatat nomornya.
+          if (!String(customer.device_id ?? "")) {
+            db.prepare(`UPDATE customers SET device_id = ? WHERE id = ?`).run(deviceId, String(customer.id));
+            customer.device_id = deviceId;
+          }
+          // Update nama kalau sebelumnya kosong/palsu dan kini dapat pushName valid.
+          const oldName = String(customer.name ?? "");
+          if (cleanName && (oldName.startsWith("(") || oldName.startsWith("Kontak") || oldName.startsWith("Pelanggan") || !oldName)) {
+            db.prepare(`UPDATE customers SET name = ?, updated_at = ? WHERE id = ?`).run(cleanName, now, String(customer.id));
+            customer.name = cleanName;
+          }
+        }
+
+        // Hak berhenti harus selalu menang: customer dapat mencabut izin kapan
+        // saja dengan kata kunci sederhana. Status ini dicek lagi oleh engine
+        // sebelum setiap kiriman broadcast.
+        const broadcastOptOut = /^(stop|berhenti|unsubscribe|berhenti\s*promo|hapus\s*saya)$/i.test(body.trim());
+        if (broadcastOptOut) {
+          db.prepare(
+            `UPDATE customers SET broadcast_consent = 'opted_out', broadcast_consent_at = ?, broadcast_consent_source = 'customer message', updated_at = ? WHERE id = ?`
+          ).run(now, now, String(customer.id));
+        }
+
+        // Konversi per device (multi-nomor): cari percakapan utk customer ini
+        // PADA device yang sama dengan pesan masuk.
+        let convo = db
+          .prepare(`SELECT * FROM conversations WHERE customer_id = ? AND device_id = ?`)
+          .get(String(customer.id), deviceId) as Record<string, unknown> | undefined;
+        if (!convo) {
+          const cvid = `con_${Math.random().toString(36).slice(2, 10)}`;
+          db.prepare(
+            `INSERT INTO conversations (id, customer_id, device_id, last_message, last_message_at, unread, status, assigned_agent_id, tags)
+             VALUES (?, ?, ?, ?, ?, 1, 'unread', NULL, '[]')`
+          ).run(cvid, String(customer.id), deviceId, body, now);
+          convo = db.prepare(`SELECT * FROM conversations WHERE id = ?`).get(cvid) as Record<string, unknown>;
+          // 09 Sep 2026: notif pesan masuk PERTAMA utk percakapan baru -> bot Telegram.
+          try {
+            const devRow = db.prepare(`SELECT number, name, store FROM devices WHERE id = ?`).get(deviceId) as Record<string, unknown> | undefined;
+            const devNum = String(devRow?.number ?? "");
+            const devStore = String(devRow?.store ?? "");
+            const snip = String(body ?? "").replace(/\s+/g, " ").slice(0, 120);
+            monitorEvent(
+              "new_incoming",
+              `\u{1F4E5} Pesan Masuk Baru: ${name}`,
+              `Dari +${wa} (${name}) \u00b7 ke nomor +${devNum}${devStore ? ` \u00b7 ${devStore}` : ""} \u2014 "${snip}"`,
+              { deviceId, customerId: String(customer.id), convoId: cvid, wa, name, body: snip }
+            );
+          } catch { /* notif opsional */ }
+        } else {
+          db.prepare(
+            `UPDATE conversations SET last_message = ?, last_message_at = ?, unread = unread + 1, status = 'unread', last_nudge_at = NULL WHERE id = ?`
+          ).run(body, now, String(convo.id));
+        }
+        const messageId = `msg_${Math.random().toString(36).slice(2, 10)}`;
+        let storedMedia: { path: string; mime: string; size: number } | null = null;
+        let mediaError = "";
+        // Simpan gambar asli di disk agar operator dapat melihatnya kembali di Inbox.
+        // Download dilakukan best-effort; kegagalan menyimpan media tidak boleh
+        // menggagalkan pencatatan teks/caption dan auto-reply AI.
+        if (info.kind === "image") {
+          try {
+            const mediaSock = sock as unknown as {
+              downloadMediaMessage?: (m: unknown, t?: string, o?: Record<string, unknown>, p?: Record<string, unknown>) => Promise<Buffer>;
+            };
+            if (!mediaSock?.downloadMediaMessage) throw new Error("socket tidak siap unduh media");
+            // 25 Sep 2026 (fix): Baileys butuh objek pesan PENUH (msg) — lewatkan msg
+            // (bukan raw.message) agar mediaType berhasil dideteksi & buffer tidak kosong.
+            // Fallback: kalau hasil kosong, coba pakai content (msg.message) langsung.
+            let imageBuffer = await mediaSock.downloadMediaMessage(msg, "buffer", {}, {});
+            if (!imageBuffer || imageBuffer.length === 0) {
+              imageBuffer = await mediaSock.downloadMediaMessage({ message: content } as unknown as Parameters<NonNullable<typeof mediaSock.downloadMediaMessage>>[0], "buffer", {}, {});
+            }
+            if (!imageBuffer || imageBuffer.length === 0) throw new Error("buffer media kosong");
+            storedMedia = await saveIncomingMessageMedia(
+              imageBuffer,
+              info.media?.mediaType || "image/jpeg",
+              messageId
+            );
+            if (!storedMedia) throw new Error("gagal simpan media (bukan gambar)");
+          } catch (error) {
+            mediaError = error instanceof Error ? error.message.slice(0, 160) : "Gagal mengunduh media";
+            storedMedia = null;
+          }
+        }
+        // 04 Sep 2026: simpan kind ASLI (image/audio/document) — sebelumnya semua 'text'.
+        db.prepare(
+          `INSERT INTO messages (id, conversation_id, direction, body, sender, kind, created_at, agent_id, device_id, media_path, media_mime, media_name, media_size, media_error)
+           VALUES (?, ?, 'in', ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          messageId,
+          String(convo.id),
+          body,
+          name,
+          info.kind ?? "text",
+          now,
+          deviceId,
+          storedMedia?.path ?? "",
+          storedMedia?.mime ?? "",
+          info.kind === "image" ? `foto-${messageId}.${(storedMedia?.mime || "image/jpeg").split("/")[1] || "jpg"}` : "",
+          storedMedia?.size ?? 0,
+          mediaError
+        );
+
+        // Jangan membalas otomatis setelah customer mencabut izin broadcast.
+        if (broadcastOptOut) continue;
+
+        // Auto-reply AI (21 Agu 2026): panggil agent aktif → kirim balasan nyata.
+        maybeAutoReply(deviceId, jid, String(customer.id), String(convo.id), body, name, info, msg).catch((e) => {
+          try {
+            console.log(
+              JSON.stringify({ level: 50, time: new Date().toISOString(), class: "autoReply", action: "error", err: String(e) })
+            );
+          } catch { /* ignore */ }
+        });
+        try {
+          updateLeadScore(db, String(customer.id), body, String(convo.id));
+          // 08 Sep 2026: memori jangka panjang per customer (sapaan kerinduan, konteks repeat).
+          const ci = classifyCustomerIntent(body);
+          upsertCustomerMemory(db, String(customer.id), ci.intent, ci.kind);
+        } catch {
+          /* skor lead aman */
+        }
+        // 29 Agu 2026: deteksi risiko (kasar/spam/injeksi/marah/minta admin/kecewa)
+        // → monitor_event untuk bot Telegram. Aman dibungkus try.
+        try {
+          emitRiskEvents(wa, name, body, String(customer.id), String(convo.id), deviceId);
+        } catch {
+          /* deteksi risiko aman */
+        }
+      } catch {
+        /* ignore routing errors */
+      }
+    }
+  });
+
+  return null;
+  } finally {
+    connecting.delete(deviceId);
+  }
+}
+
+/** Nomor WA akun sendiri (dari socket), tanpa suffix :id. */
+function getOwnWaId(sock: unknown): string {
+  try {
+    const s = sock as { user?: { id?: string } };
+    return String(s.user?.id ?? "").split(":")[0];
+  } catch {
+    return "";
+  }
+}
+
+function extractText(content: unknown): string | null {
+  if (!content || typeof content !== "object") return null;
+  const c = content as Record<string, unknown>;
+  if (typeof c.conversation === "string") return c.conversation;
+  if (c.extendedTextMessage && typeof (c.extendedTextMessage as Record<string, unknown>).text === "string") {
+    return (c.extendedTextMessage as Record<string, unknown>).text as string;
+  }
+  if (c.imageMessage && typeof (c.imageMessage as Record<string, unknown>).caption === "string") {
+    return (c.imageMessage as Record<string, unknown>).caption as string;
+  }
+  return null;
+}
+
+/**
+ * 29 Agu 2026: deskripsi pesan multi-tipe (teks + media) agar media TIDAK di-drop.
+ * Foto → kind "image" (diproses vision); audio/video/dokumen/lokasi → diteruskan
+ * sebagai pesan deskriptif supaya AI merespon natural (mis. minta ketik teks).
+ */
+function describeMessage(content: unknown): {
+  body: string;
+  kind: string;
+  media?: { data: string; mediaType: string };
+} | null {
+  if (!content || typeof content !== "object") return null;
+  const c = content as Record<string, unknown>;
+  if (typeof c.conversation === "string" && c.conversation.trim()) {
+    return { body: c.conversation.trim(), kind: "text" };
+  }
+  if (c.extendedTextMessage && typeof (c.extendedTextMessage as Record<string, unknown>).text === "string") {
+    const t = (c.extendedTextMessage as Record<string, unknown>).text as string;
+    if (t.trim()) return { body: t.trim(), kind: "text" };
+  }
+  if (c.imageMessage) {
+    const im = c.imageMessage as Record<string, unknown>;
+    const cap = String(im.caption ?? "").trim();
+    return {
+      body: cap ? `[Foto] ${cap}` : "[Foto]",
+      kind: "image",
+      media: { data: "", mediaType: String(im.mimetype || "image/jpeg") },
+    };
+  }
+  if (c.audioMessage) {
+    const am = c.audioMessage as Record<string, unknown>;
+    const isVoice = String(am.ptt ?? "") === "true";
+    return {
+      body: isVoice ? "[Pesan suara]" : "[Audio]",
+      kind: "audio",
+      media: { data: "", mediaType: String(am.mimetype || "audio/ogg; codecs=opus") },
+    };
+  }
+  if (c.videoMessage) {
+    const vm = c.videoMessage as Record<string, unknown>;
+    const cap = String(vm.caption ?? "").trim();
+    return { body: cap ? `[Video] ${cap}` : "[Video]", kind: "video" };
+  }
+  if (c.documentMessage) {
+    const dm = c.documentMessage as Record<string, unknown>;
+    const fn = String(dm.fileName ?? "dokumen");
+    return {
+      body: `[Dokumen: ${fn}]`,
+      kind: "document",
+      media: { data: "", mediaType: String(dm.mimetype || "application/pdf") },
+    };
+  }
+  if (c.locationMessage) return { body: "[Lokasi]", kind: "location" };
+  if (c.contactMessage) return { body: "[Kontak]", kind: "contact" };
+  if (c.stickerMessage) return { body: "[Stiker]", kind: "sticker" };
+  return null;
+}
+
+/** Auto-reply AI (21 Agu 2026, v2): pesan masuk → pilih agent → cek jadwal/handoff →
+ *  kirim greeting untuk chat baru → sertakan memori percakapan + katalog produk live
+ *  + riwayat order → panggil provider → eksekusi ORDER bila diminta → balas nyata.
+ *  Aman: tidak pernah throw, ada rate-limit 15 detik per percakapan. */
+// ── F1 SALES ENGINE (23 Agu 2026): kuota anti-spam harga ────────────────
+const PRICE_QUOTA_MAX = 3; // maks 3x tanya harga per kategori per hari
+
+// 04 Sep 2026: kata obrolan biasa JANGAN dianggap kata cari produk (memicu spam sinyal restock).
+const NOISE_KW_RE =
+  /^(iya+|yah+|yaa+|ya+|ok+|oke+|okey|okei|okeh|sip+|mantap|mantul|hehe+|haha+|wkwk+|balas|maaf|malam|siang|pagi|sore|kak+|gan|min|bro|bang|siap+|thanks|thank|makasih|terimakasih|boleh|kirim|nanti|dulu|aja|deh|dong|belum|sudah|gimana|kenapa|biar|mau|foto|gambar|sharlok|serlok|sherlok|sarlok|syarlok|konfirmasi|alamat|pesan|nota|harga|stok|berapa|bisa|tolong|info|cek|lihat|minta|kasih|tau|tahu|no|yes|titip|salam|wassalam|assalamualaikum)$/i;
+
+// 04 Sep 2026: cooldown sinyal restock per customer (30 menit) — hindari banjir Telegram.
+const productMissingCooldown = new Map<string, number>();
+
+/** Deteksi kategori produk yang ditanyakan pelanggan (via katalog live). */
+function detectPriceCategory(db: ReturnType<typeof getDb>, body: string): string | null {
+  const p = findProduct(db, body);
+  return p ? String(p.category ?? "Umum") : null;
+}
+
+/** Sisa kuota tanya harga (reset otomatis per 24 jam). */
+function getPriceQuota(db: ReturnType<typeof getDb>, customerId: string, category: string): number {
+  const row = db
+    .prepare(`SELECT count, updated_at FROM price_queries WHERE customer_id = ? AND category = ?`)
+    .get(customerId, category) as { count: number; updated_at: string } | undefined;
+  if (!row) return 0;
+  if (row.updated_at && Date.now() - new Date(row.updated_at).getTime() > 24 * 3600 * 1000) return 0;
+  return Number(row.count ?? 0);
+}
+
+/** Naikkan kuota tanya harga untuk customer+kategori (upsert). */
+function incPriceQuota(db: ReturnType<typeof getDb>, customerId: string, category: string) {
+  const now = new Date().toISOString();
+  const row = db
+    .prepare(`SELECT id FROM price_queries WHERE customer_id = ? AND category = ?`)
+    .get(customerId, category) as { id: string } | undefined;
+  if (row) {
+    db.prepare(`UPDATE price_queries SET count = count + 1, updated_at = ? WHERE customer_id = ? AND category = ?`).run(
+      now,
+      customerId,
+      category
+    );
+  } else {
+    db.prepare(
+      `INSERT INTO price_queries (id, customer_id, category, count, updated_at) VALUES (?, ?, ?, 1, ?)`
+    ).run(`pq_${Math.random().toString(36).slice(2, 10)}`, customerId, category, now);
+  }
+}
+
+// ── F1: pecah pesan panjang jadi bubble chat (max ~450 char/bubble) ───────
+function splitMessage(text: string): string[] {
+  const MAX = 450;
+  if (text.length <= MAX) return [text];
+  const parts = String(text)
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const chunks: string[] = [];
+  let cur = "";
+  for (const p of parts) {
+    const next = cur ? `${cur}\n${p}` : p;
+    if (next.length > MAX && cur) {
+      chunks.push(cur);
+      cur = p;
+    } else {
+      cur = next;
+    }
+  }
+  if (cur) chunks.push(cur);
+  return chunks.length ? chunks : [text];
+}
+
+// ── F2 CRM (23 Agu 2026): skor lead, tag otomatis, simpan alamat ──────────
+// 08 Sep 2026: klasifikasi intent v2 (service/beli_sparepart/beli_aksesoris) —
+// dipakai utk prediksi kebutuhan customer + segmentasi CRM + notif Telegram.
+export type CustomerIntent =
+  | "beli"
+  | "tanya_harga"
+  | "tanya_stok"
+  | "service"
+  | "komplain"
+  | "lain";
+
+export function classifyCustomerIntent(body: string): { intent: CustomerIntent; kind: string } {
+  const lower = String(body ?? "").toLowerCase();
+  // Komplain/marah paling atas — prioritas penanganan manusia.
+  if (/(komplain|kecewa|penipu|scam|refund|marah|bego|bodoh|tolol|cacat produksi|garansi\s+(tidak|tak|gak|ndak)|tipu)/i.test(lower)) {
+    return { intent: "komplain", kind: "" };
+  }
+  // SERVICE: gejala kerusakan / perbaikan / pasang / tracking / status HP diservice.
+  const svc =
+    /(\bservice\b|servis|perbaiki|perbaikan|rusak|mati total|matot|tidak\s+(bisa\s+)?nyala|tak nyala|gak nyala|ndak nyala|kena air|kemasukan air|kecemplung|\bdrop\b|boros|baterai.*(turun|boros|cepat habis)|ganti\s+(lcd|layar|baterai|batre|battery|kaca|ic\b|housing)|pasang|pecah|bergaris|garis tipis|blank|hitam\s+layar|touchscreen|reball|tracking|nota service|kapan selesai|sudah selesai|masih diproses|klaim|\bic\s+(charge|power|audio)|hp\s+(saya|sy|aku|gua)|iphone\s+(saya|sy|aku|gua)|macbook\s+(saya|sy|aku|gua)|ipad\s+(saya|sy|aku|gua)|laptop\s+(saya|sy|aku|gua)|watch\s+(saya|sy|aku|gua))/i.test(lower);
+  if (svc) return { intent: "service", kind: "" };
+  // BELI / harga / stok.
+  if (/(mau|ingin|bisa|pengen|beli|order|pesan|ambil|butuh|perlu|jual|cari|nyari|ready|stok|tersedia|\bada\b|berapa\s*(harga)?|harga)/i.test(lower)) {
+    if (/(mau|ingin|pengen|bisa|mau)\s*(beli|order|pesan|ambil)|beli sekarang|order sekarang|pesan sekarang|butuh\s+barang|butuh\s+part/i.test(lower)) {
+      return { intent: "beli", kind: "" };
+    }
+    if (/harga|berapa/.test(lower)) return { intent: "tanya_harga", kind: "" };
+    if (/stok|ready|tersedia/.test(lower)) return { intent: "tanya_stok", kind: "" };
+    return { intent: "beli", kind: "" };
+  }
+  return { intent: "lain", kind: "" };
+}
+
+/** sparepart vs aksesoris — dari kategori produk teratas hasil pencarian fuzzy. */
+function classifyProductKind(db: ReturnType<typeof getDb>, body: string): string {
+  try {
+    const all = db
+      .prepare(
+        `SELECT id, name, category FROM products WHERE active = 1`
+      )
+      .all() as { id: string; name: string; category: string }[];
+    const ranked = rankProducts(all as unknown as import("./fuzzy").ProductRow[], body);
+    if (!ranked.length) return "";
+    const topCat = String(ranked[0].product.category ?? "").toUpperCase();
+    if (/^(ACC|ACCESSORIES|CASE|CLEAR|SPACE|TEMPER|LENS|STRAP|HEADSET|USB|KABEL|HOLDER|TOOLS|ANTI GORES|AG\/)/.test(topCat)) {
+      return "aksesoris";
+    }
+    return "sparepart";
+  } catch {
+    return "";
+  }
+}
+
+function updateLeadScore(
+  db: ReturnType<typeof getDb>,
+  customerId: string,
+  body: string,
+  convoId = ""
+) {
+  try {
+    const cls = classifyCustomerIntent(body);
+    if (cls.intent === "lain") return;
+    let { intent, kind } = cls;
+    // Beli/harga/stok: tentukan sparepart vs aksesoris dari kategori produk teratas.
+    if (intent === "beli" || intent === "tanya_harga" || intent === "tanya_stok") {
+      kind = classifyProductKind(db, body);
+    }
+    let points = 0;
+    if (intent === "beli") points = 30;
+    else if (intent === "tanya_harga") points = 20;
+    else if (intent === "tanya_stok") points = 10;
+    else if (intent === "service") points = 25;
+    else if (intent === "komplain") points = -10;
+    const now = new Date().toISOString();
+    const row = db.prepare(`SELECT score FROM lead_scores WHERE customer_id = ?`).get(customerId) as
+      | { score: number }
+      | undefined;
+    let newScore = Math.max(0, points);
+    if (row) {
+      newScore = Math.max(0, Number(row.score ?? 0) + points);
+      db.prepare(
+        `UPDATE lead_scores SET score = ?, last_intent = ?, intent_kind = ?, updated_at = ? WHERE customer_id = ?`
+      ).run(newScore, intent, kind, now, customerId);
+    } else {
+      db.prepare(
+        `INSERT INTO lead_scores (customer_id, score, last_intent, intent_kind, updated_at) VALUES (?, ?, ?, ?, ?)`
+      ).run(customerId, newScore, intent, kind, now);
+    }
+    // 08 Sep 2026: tag intent di conversation (prediksi kebutuhan — tampil di inbox/CRM).
+    if (convoId) {
+      try {
+        const c = db.prepare(`SELECT tags FROM conversations WHERE id = ?`).get(convoId) as
+          | { tags?: string }
+          | undefined;
+        let tags: Record<string, unknown>[] = [];
+        try {
+          tags = JSON.parse(String(c?.tags ?? "[]"));
+          if (!Array.isArray(tags)) tags = [];
+        } catch {
+          tags = [];
+        }
+        const rest = tags.filter((t) => String((t as Record<string, unknown>).type) !== "intent");
+        rest.push({ type: "intent", value: intent, kind, at: now });
+        db.prepare(`UPDATE conversations SET tags = ? WHERE id = ?`).run(JSON.stringify(rest), convoId);
+      } catch {
+        /* tag aman */
+      }
+    }
+    // Bot Telegram: lead panas (skor ≥ 70) — pantau oleh agent manusia.
+    if (newScore >= 70) {
+      try {
+        const cust = db.prepare(`SELECT name FROM customers WHERE id = ?`).get(customerId) as
+          | { name?: string }
+          | undefined;
+        monitorEvent(
+          "lead_hot",
+          `🔥 Lead Hot (${newScore}): ${String(cust?.name ?? customerId)}`,
+          `Intent: ${intent}${kind ? ` · ${kind}` : ""} · "${String(body).slice(0, 100)}"`,
+          { customerId, score: newScore, intent, kind }
+        );
+      } catch { /* ignore */ }
+    }
+  } catch {
+    /* aman */
+  }
+}
+
+/** 08 Sep 2026: memori jangka panjang per customer — ringkasan permanen di DB.
+ *  Dipakai utk sapaan kerinduan (days_since_prev) & konteks repeat customer. */
+function upsertCustomerMemory(
+  db: ReturnType<typeof getDb>,
+  customerId: string,
+  intent: string,
+  kind: string
+) {
+  try {
+    const now = new Date().toISOString();
+    const row = db.prepare(`SELECT last_interaction_at FROM customer_memories WHERE customer_id = ?`).get(customerId) as
+      | { last_interaction_at?: string | null }
+      | undefined;
+    const orderCount = (
+      db.prepare(`SELECT COUNT(*) c FROM orders WHERE customer_id = ?`).get(customerId) as { c: number }
+    ).c;
+    let daysSince = 0;
+    if (row?.last_interaction_at) {
+      const prev = new Date(String(row.last_interaction_at)).getTime();
+      if (prev) daysSince = Math.max(0, Math.floor((Date.now() - prev) / 86400000));
+    }
+    if (row) {
+      db.prepare(
+        `UPDATE customer_memories SET message_count = message_count + 1, order_count = ?,
+         last_intent = CASE WHEN ? != 'lain' THEN ? ELSE last_intent END,
+         intent_kind = CASE WHEN ? != 'lain' THEN ? ELSE intent_kind END,
+         days_since_prev = ?, last_interaction_at = ?, updated_at = ? WHERE customer_id = ?`
+      ).run(orderCount, intent, intent, intent, kind, daysSince, now, now, customerId);
+    } else {
+      db.prepare(
+        `INSERT INTO customer_memories (customer_id, summary, message_count, order_count, last_intent, intent_kind, days_since_prev, last_interaction_at, created_at, updated_at)
+         VALUES (?, '{}', 1, ?, ?, ?, 0, ?, ?, ?)`
+      ).run(customerId, orderCount, intent, kind, now, now, now);
+    }
+  } catch {
+    /* memori aman */
+  }
+}
+
+/** Tag otomatis dari riwayat belanja: Wholesale ≥5 order · VIP ≥2 order & ≥1jt · Retail pernah beli. */
+export function autoTagCustomer(db: ReturnType<typeof getDb>, customerId: string) {
+  try {
+    const c = db.prepare(`SELECT total_spent, order_count, tag FROM customers WHERE id = ?`).get(customerId) as
+      | { total_spent: number; order_count: number; tag: string | null }
+      | undefined;
+    if (!c) return;
+    const spent = Number(c.total_spent ?? 0);
+    const orders = Number(c.order_count ?? 0);
+    let tag: string | null = null;
+    if (orders >= 5) tag = "Wholesale";
+    else if (orders >= 2 && spent >= 1000000) tag = "VIP";
+    else if (spent > 0) tag = "Retail";
+    if (tag && String(c.tag ?? "") !== tag) {
+      db.prepare(`UPDATE customers SET tag = ? WHERE id = ?`).run(tag, customerId);
+    }
+  } catch {
+    /* aman */
+  }
+}
+
+/** Simpan alamat pelanggan (dari direktif ALAMAT: di balasan AI). */
+function saveCustomerAddress(db: ReturnType<typeof getDb>, customerId: string, rawAddress: string): boolean {
+  const addr = String(rawAddress).trim();
+  if (!addr) return false;
+  try {
+    db.prepare(`UPDATE customers SET address = ?, last_activity = ? WHERE id = ?`).run(
+      addr,
+      new Date().toISOString(),
+      customerId
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 04 Sep 2026: deteksi alamat TOKO/penjemputan — JANGAN disimpan sebagai alamat kirim customer.
+ *  (Bug nyata: AI menulis alamat toko Jl. H. Hayun sebagai direktif ALAMAT: dan tersimpan
+ *  sebagai alamat customer.) */
+function isStoreAddress(db: ReturnType<typeof getDb>, addr: string): boolean {
+  const norm = (s: string) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  const target = norm(addr);
+  if (!target || target.length < 10) return false;
+  // Penanda jalan toko — kemunculan satu saja sudah hampir pasti alamat toko.
+  if (/\b(hayun|upnormal|ratulangi|tadulako)\b/.test(target)) return true;
+  const sources: string[] = [];
+  try {
+    const settings = db.prepare(`SELECT store_address FROM settings LIMIT 1`).get() as
+      | Record<string, unknown>
+      | undefined;
+    if (settings?.store_address) sources.push(String(settings.store_address));
+    const agents = db.prepare(`SELECT store_address FROM ai_agents WHERE active = 1`).all() as Record<
+      string,
+      unknown
+    >[];
+    for (const a of agents) if (a.store_address) sources.push(String(a.store_address));
+  } catch {
+    /* kolom optional */
+  }
+  for (const src of sources) {
+    const n = norm(src);
+    if (!n) continue;
+    if (target.includes(n) || n.includes(target)) return true;
+  }
+  return false;
+}
+
+/** Log keputusan auto-reply (ringan, utk debugging). */
+function logAutoReply(action: string, convoId: string, body: string, deviceId: string, extra = "") {
+  try {
+    console.log(
+      JSON.stringify({
+        level: 30,
+        time: new Date().toISOString(),
+        class: "autoReply",
+        action,
+        convoId,
+        deviceId,
+        body: String(body).slice(0, 120),
+        extra,
+      })
+    );
+  } catch { /* ignore */ }
+}
+
+/**
+ * Antrian tunda per percakapan (30 Agu 2026): pesan yang kena rate-limit
+ * TIDAK dibuang — di-coalesce & diproses lagi setelah jendela lewat,
+ * supaya tidak ada chat customer yang hilang.
+ */
+const pendingReplyTimers = new Map<
+  string,
+  { args: Parameters<typeof maybeAutoReply>; timer: NodeJS.Timeout }
+>();
+
+// 08 Sep 2026: kunci per-conversation — anti double-reply (bug nyata: 2 balasan
+// utk 1 pesan masuk saat pesan beruntun). Selama reply sedang dibuat, pesan baru
+// di-merge ke timer coalesce, bukan diproses paralel.
+const autoReplyBusy = new Set<string>();
+
+async function firePendingReply(convoId: string) {
+  const entry = pendingReplyTimers.get(convoId);
+  if (!entry) return;
+  pendingReplyTimers.delete(convoId);
+  try {
+    const db = getDb();
+    const lastOut = db
+      .prepare(
+        `SELECT created_at FROM messages WHERE conversation_id = ? AND direction = 'out' ORDER BY rowid DESC LIMIT 1`
+      )
+      .get(convoId) as { created_at: string } | undefined;
+    const lastIn = db
+      .prepare(
+        `SELECT created_at FROM messages WHERE conversation_id = ? AND direction = 'in' ORDER BY rowid DESC LIMIT 1`
+      )
+      .get(convoId) as { created_at: string } | undefined;
+    // Sudah dijawab (atau tidak ada pesan masuk) → lewati.
+    if (!lastIn) return;
+    if (lastOut && new Date(lastOut.created_at).getTime() > new Date(lastIn.created_at).getTime()) return;
+    await maybeAutoReply(...entry.args);
+  } catch (e) {
+    logAutoReply("error", convoId, "", "", String(e));
+  }
+}
+
+async function maybeAutoReply(
+  deviceId: string,
+  fromJid: string,
+  customerId: string,
+  convoId: string,
+  body: string,
+  customerName: string,
+  info?: { body: string; kind: string; media?: { data: string; mediaType: string } },
+  rawMsg?: unknown
+) {
+  try {
+    const db = getDb();
+    const device = db
+      .prepare(`SELECT * FROM devices WHERE id = ?`)
+      .get(deviceId) as { number?: string; phone?: string; ai_paused?: number; store?: string } | undefined;
+    // Tombol pause AI per nomor (21 Agu 2026): saat ai_paused = 1, agent
+    // tidak merespon device ini — pesan tetap masuk inbox.
+    if (device && Number(device.ai_paused ?? 0) === 1) return;
+    // 08 Sep 2026: anti double-reply — reply lain sedang dibuat utk chat ini →
+    // antre coalesce (pesan tidak hilang, dijawab setelah reply selesai).
+    if (autoReplyBusy.has(convoId)) {
+      const pending = pendingReplyTimers.get(convoId);
+      if (pending) clearTimeout(pending.timer);
+      pendingReplyTimers.set(convoId, {
+        args: [deviceId, fromJid, customerId, convoId, body, customerName, info, rawMsg],
+        timer: setTimeout(() => firePendingReply(convoId), 6000),
+      });
+      logAutoReply("busy-queued", convoId, body, deviceId);
+      return;
+    }
+    autoReplyBusy.add(convoId);
+    setTimeout(() => autoReplyBusy.delete(convoId), 60000);
+    const agents = db
+      .prepare(`SELECT * FROM ai_agents WHERE active = 1 ORDER BY created_at ASC`)
+      .all() as Record<string, unknown>[];
+    if (!agents.length) return;
+
+    // Pilih agent pertama yang wa_numbers kosong (= semua nomor) atau memuat nomor device ini.
+    // Kolom devices = `number` (bukan `phone`) — bug fix 21 Agu 2026:
+    // sebelumnya selalu undefined → agent dengan wa_numbers spesifik tidak pernah match.
+    const devicePhone = normalizeWaNumber(String(device?.number ?? device?.phone ?? ""));
+    const matching = agents.filter((a) => {
+      let nums: string[] = [];
+      try {
+        nums = JSON.parse(String(a.wa_numbers ?? "[]"));
+      } catch {
+        nums = [];
+      }
+      return !nums.length || nums.includes(devicePhone) || nums.includes(deviceId);
+    }) as Record<string, unknown>[];
+    if (!matching.length) return;
+
+    // ROUTING INTENT (CS vs Sales): Nevra (bisa buat_order) utk harga/order;
+    // iKiko CS (tanpa buat_order) utk service/komplain/tracking/umum.
+    let agent: Record<string, unknown> | undefined;
+    if (matching.length > 1) {
+      const canOrder = (a: Record<string, unknown>) => {
+        let acts: string[] = [];
+        try {
+          acts = JSON.parse(String(a.allowed_actions ?? "[]"));
+        } catch {
+          acts = [];
+        }
+        return acts.includes("buat_order") || acts.includes("create_order");
+      };
+      const buy = /(beli|order|pesan|harga|berapa|stok|ready|ongkir|cara.bayar|katalog|sparepart.*(harga|beli)|baterai.*(harga|beli)|lcd.*(harga|beli))/i.test(body);
+      const svc = /(service|rusak|ganti|komplain|marah|garansi|tracking|nota service|kapan selesai|gejala|mati total|tidak nyala|layar pecah|baterai boros|macet|kena air|refund|proses)/i.test(body);
+      const sales = matching.find(canOrder) as Record<string, unknown> | undefined;
+      const cs = matching.find((a) => !canOrder(a)) as Record<string, unknown> | undefined;
+      if (buy && !svc && sales) agent = sales;
+      else if (svc && cs) agent = cs;
+      else if (cs) agent = cs;
+      else agent = matching[0];
+    } else {
+      agent = matching[0];
+    }
+    if (!agent) return;
+
+    const convo = db.prepare(`SELECT * FROM conversations WHERE id = ?`).get(convoId) as
+      | Record<string, unknown>
+      | undefined;
+
+    // Human handoff aktif → AI diam, manusia yang balas.
+    if (Number(convo?.handoff ?? 0) === 1) return;
+
+    // Jadwal agent (21 Agu 2026): di luar jam kerja → kirim pesan out-of-hours
+    // 1x (cooldown 8 jam), bukan hanya diam (F1 23 Agu 2026).
+    if (!isWithinAgentSchedule(agent)) {
+      const lastOoo = String(convo?.ooo_replied_at ?? "");
+      const isCool = lastOoo && Date.now() - new Date(lastOoo).getTime() < 8 * 3600 * 1000;
+      if (!isCool) {
+        const now = new Date().toISOString();
+        const msg =
+          "Terima kasih sudah menghubungi iKARAL Professional Service 🙏\n" +
+          "Jam operasional kami 09.00–21.00 WITA. Tim kami akan balas besok pagi ya kak. " +
+          "Untuk keadaan darurat silakan hubungi langsung nomor toko kami 😊";
+        const ready = await waitForDeviceConnected(deviceId, 5000);
+        if (ready) {
+          const sent = await sendTextMessage(deviceId, fromJid, msg);
+          if (sent) {
+            persistOutMessage(db, convoId, msg, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+            db.prepare(
+              `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied', ooo_replied_at = ? WHERE id = ?`
+            ).run(msg, now, now, convoId);
+          }
+        }
+      }
+      return;
+    }
+
+    const settings = db.prepare(`SELECT * FROM settings LIMIT 1`).get() as
+      | Record<string, unknown>
+      | undefined;
+
+    // Trigger handoff: keyword admin (settings) atau kata komplain/emosi.
+    const handoffKw = String(settings?.handoff_keyword ?? "admin").toLowerCase().trim();
+    if (
+      (handoffKw && body.toLowerCase().includes(handoffKw)) ||
+      detectEscalation(agent, body)
+    ) {
+      db.prepare(
+        `UPDATE conversations SET handoff = 1, unread = unread + 1, status = 'unread' WHERE id = ?`
+      ).run(convoId);
+      // Bot Telegram: butuh campur tangan manusia.
+      try {
+        monitorEvent(
+          "handoff",
+          `🫂 Handoff: ${customerName}`,
+          `"${body.slice(0, 120)}"`,
+          { customerId, convoId, body: body.slice(0, 300) }
+        );
+      } catch { /* ignore */ }
+
+      // 29 Agu 2026: TIKET KOMPLAIN → laporan ke nomor owner (RAHASIA, tidak
+      // pernah bocor ke customer) + konfirmasi tiket ke customer.
+      try {
+        const tck = `TCK-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Math.random()
+          .toString(36)
+          .slice(2, 6)
+          .toUpperCase()}`;
+        const customerWaRaw = fromJid.split("@")[0] ?? "";
+        const customerWaDisplay = customerWaRaw.startsWith("62")
+          ? `0${customerWaRaw.slice(2)}`
+          : customerWaRaw;
+        const tckText =
+          `📋 TIKET KOMPLAIN #${tck}\n` +
+          `━━━━━━━━━━━━━━━━\n` +
+          `👤 Nama: ${customerName}\n` +
+          `📱 WA: ${customerWaDisplay}\n` +
+          `🕐 Waktu: ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Makassar" })}\n` +
+          `📝 Isi pesan:\n"${body.slice(0, 500)}"\n` +
+          `━━━━━━━━━━━━━━━━\n` +
+          `ℹ️ Agent: ${String(agent.name ?? "AI")} — chat sudah dialihkan ke manusia.`;
+        let owners: string[] = [];
+        try {
+          owners = JSON.parse(String(settings?.owner_wa_numbers ?? "[]"));
+        } catch {
+          owners = [];
+        }
+        const ready3 = await waitForDeviceConnected(deviceId, 5000);
+        if (ready3) {
+          for (const ow of owners) {
+            const owJid = /@s\.whatsapp\.net$/.test(ow)
+              ? ow
+              : `${ow.replace(/^0/, "62")}@s.whatsapp.net`;
+            try {
+              await sendTextMessage(deviceId, owJid, tckText);
+            } catch { /* per owner */ }
+          }
+          const confirmMsg =
+            `Baik kak, komplain kakak akan saya teruskan ke admin, mohon ditunggu ya 🙏\n` +
+            `Komplain kakak sudah tercatat dengan tiket #${tck} — admin akan segera menghubungi.`;
+          const sentC = await sendTextMessage(deviceId, fromJid, confirmMsg);
+          if (sentC) {
+            persistOutMessage(db, convoId, confirmMsg, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+            db.prepare(
+              `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+            ).run(confirmMsg, new Date().toISOString(), convoId);
+          }
+        }
+      } catch { /* alert aman */ }
+      return;
+    }
+
+    // F1 (23 Agu 2026): KUOTA ANTI-SPAM HARGA — maks 3x tanya harga per
+    // kategori per pelanggan per hari. Setelah itu AI tidak sebut harga lagi.
+    const quotaCategory = detectPriceCategory(db, body);
+    if (quotaCategory) {
+      const q = getPriceQuota(db, customerId, quotaCategory);
+      if (q >= PRICE_QUOTA_MAX) {
+        const ready = await waitForDeviceConnected(deviceId, 5000);
+        if (ready) {
+          const msg =
+            `Kak, untuk harga produk ${quotaCategory} sudah saya sampaikan beberapa kali tadi ya 😊 ` +
+            `Silakan mampir langsung ke toko iKARAL atau hubungi admin kami untuk informasi lebih lanjut & penawaran terbaik 🙏`;
+          const sent = await sendTextMessage(deviceId, fromJid, msg);
+          if (sent) {
+            persistOutMessage(db, convoId, msg, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+            db.prepare(
+              `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+            ).run(msg, new Date().toISOString(), convoId);
+          }
+        }
+        return;
+      }
+    }
+
+    // Bot Telegram: barang dicari tapi TIDAK ada di katalog → sinyal restock.
+    try {
+      // 04 Sep 2026: kata obrolan biasa (iya, balas, maaf, dst) jangan jadi sinyal restock.
+      const kw = extractKeywords(body).filter((k) => !NOISE_KW_RE.test(k));
+      // 30 Agu 2026: filter noise — sapaan singkat/umum jangan jadi sinyal restock.
+      const trimmed = String(body).trim();
+      const isNoise =
+        trimmed.length < 4 ||
+        /^(halo|hallo|haloo|hai|hii|p|tes|test|coba|oke|ok|okay|gan|kak|bro|min|admin|boss|assalamualaikum|selamat pagi|selamat siang|selamat sore|selamat malam|permisi|maaf|ya|y|iy|siap|makasih|terima kasih|thank you)$/i.test(trimmed);
+      if (kw.length > 0 && !findProduct(db, body) && !isNoise) {
+        // 04 Sep 2026: cooldown 30 menit per customer biar Telegram tidak banjir.
+        const lastPm = productMissingCooldown.get(customerId) ?? 0;
+        if (Date.now() - lastPm >= 30 * 60 * 1000) {
+          productMissingCooldown.set(customerId, Date.now());
+          monitorEvent(
+            "product_missing",
+            `🔍 Dicari tidak ada: "${kw.join(", ")}"`,
+            `Oleh ${customerName} · "${body.slice(0, 100)}"`,
+            { customerId, keywords: kw, body: body.slice(0, 300) }
+          );
+        }
+      }
+    } catch { /* ignore */ }
+
+    // Rate-limit anti-loop (30 Agu 2026 — fix pesan hilang): balasan AI terakhir
+    // < 5 detik → tunda & gabungkan (coalesce), JANGAN buang pesan.
+    // Pengecualian: balasan terakhir = greeting toko → pesan lanjutan customer
+    // WAJIB diproses (sebelumnya "Saya mau beli LCD" hilang karena dibalas
+    // < 15 dtk setelah greeting).
+    const lastOut = db
+      .prepare(
+        `SELECT created_at, body FROM messages WHERE conversation_id = ? AND direction = 'out' ORDER BY rowid DESC LIMIT 1`
+      )
+      .get(convoId) as { created_at: string; body: string } | undefined;
+    const greetingText = String(settings?.auto_reply_greeting ?? "").trim();
+    const lastWasGreeting =
+      !!lastOut && !!greetingText && String(lastOut.body).trim() === greetingText.trim();
+    if (
+      lastOut &&
+      !lastWasGreeting &&
+      Date.now() - new Date(lastOut.created_at).getTime() < 5000
+    ) {
+      const pending = pendingReplyTimers.get(convoId);
+      if (pending) clearTimeout(pending.timer);
+      pendingReplyTimers.set(convoId, {
+        args: [deviceId, fromJid, customerId, convoId, body, customerName, info, rawMsg],
+        timer: setTimeout(() => firePendingReply(convoId), 6000),
+      });
+      logAutoReply("rate-limited-queued", convoId, body, deviceId);
+      return;
+    }
+
+    // Pesan pertama dari pelanggan → sambut dengan greeting toko (tanpa panggil AI).
+    // 25 Sep 2026 (perintah Kapten): sapaan WAJIB menyebut nama pelanggan bila
+    // nama diketahui (bukan "Kontak 08xx" / kosong). Dukung placeholder {nama}.
+    const msgCount = db
+      .prepare(`SELECT COUNT(*) AS c FROM messages WHERE conversation_id = ?`)
+      .get(convoId) as { c: number };
+    const greetingRaw = String(settings?.auto_reply_greeting ?? "").trim();
+    const hasRealName =
+      !!customerName &&
+      !/^(0[0-9]+|kontak|unknown|customer|pelanggan)$/i.test(String(customerName).trim()) &&
+      String(customerName).trim().length >= 2;
+    const greeting = greetingRaw
+      ? greetingRaw.replace(/\{[Nn]ama\}/g, hasRealName ? String(customerName).trim() : "Kak")
+        + (hasRealName && !greetingRaw.includes("{nama}") && !greetingRaw.includes("{Nama}")
+            ? ``
+            : ``)
+      : "";
+    if (msgCount.c <= 1 && greeting) {
+      logAutoReply("greeting", convoId, body, deviceId);
+      const ready = await waitForDeviceConnected(deviceId, 5000);
+      if (ready) {
+        const sent = await sendTextMessage(deviceId, fromJid, greeting);
+        if (sent) {
+          persistOutMessage(db, convoId, greeting, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+        }
+      }
+      return;
+    }
+
+    // Memori percakapan: kirim riwayat 20 pesan terakhir (tanpa pesan ini) ke AI
+    // (08 Sep 2026: 12 → 20, memory lebih besar utk konteks — perintah Kapten).
+    const historyRows = db
+      .prepare(
+        `SELECT direction, body FROM messages
+         WHERE conversation_id = ? AND rowid < (SELECT MAX(rowid) FROM messages WHERE conversation_id = ?)
+           AND created_at >= datetime('now', '-1 day')
+         ORDER BY rowid DESC LIMIT 20`
+      )
+      .all(convoId, convoId) as { direction: string; body: string }[];
+    const history: ChatHistoryItem[] = historyRows
+      .reverse()
+      .map((r) => ({
+        role: r.direction === "out" ? ("assistant" as const) : ("user" as const),
+        content: String(r.body),
+      }));
+
+    // Konteks ekstra: katalog produk live + riwayat order pelanggan.
+    let extraContext = buildExtraContext(db, agent, body, customerId);
+
+    // 08 Sep 2026 (perintah Kapten): iKiko (price_source='service') ambil harga
+    // dari service.ikaral.id — ISOLASI: data di-inject, link TIDAK pernah ke customer.
+    if (String(agent.price_source) === "service" && getAgentDataAccess(String(agent.id ?? "")).service_pricelist) {
+      try {
+        const svcCtx = await buildServicePriceContext(body);
+        if (svcCtx) extraContext += "\n\n" + svcCtx;
+      } catch { /* harga service opsional */ }
+    }
+    // 08 Sep 2026: customer kirim nomor service/nota → cek status live (API POS).
+    const svcCode = extractServiceCode(body);
+    if (svcCode && getAgentDataAccess(String(agent.id ?? "")).service_pricelist) {
+      try {
+        const st = await fetchServiceStatus(svcCode);
+        if (st) extraContext += "\n\n" + st;
+      } catch { /* status service opsional */ }
+    }
+    // 08 Sep 2026: iKiko (CS) — "cari sumber di luar" via SearXNG utk edukasi penyebab
+    // kerusakan (aktif bila settings.knowledge_search_enabled & pertanyaan edukasi).
+    if (!agentAllowsAction(agent, "create_order")) {
+      try {
+        const extCtx = await searchKnowledge(body);
+        if (extCtx) extraContext += "\n\n" + extCtx;
+      } catch { /* pencarian eksternal opsional */ }
+    }
+
+    // 08 Sep 2026: alamat penjemputan ojol mengikuti cabang line WA (device.store) —
+    // sebelumnya selalu Palu. Perintah Kapten.
+    const devStore = String(device?.store ?? "").trim();
+    if (devStore) {
+      const storeAddr = devStore.toLowerCase().includes("manado")
+        ? "Jl. Sam Ratulangi No.245, Kembuan, Tondano Timur, Minahasa (Manado/Tondano)"
+        : "Jl. H. Hayun, Besusu Barat, Palu Timur, Sulteng (sebelah Upnormal Café) — Palu";
+      extraContext += `\n\nLINE WA INI = TOKO ${devStore}. Untuk panduan pengiriman ojol/COD, pakai alamat penjemputan: ${storeAddr}.`;
+    }
+
+    // 30 Agu 2026: TRIGGER ORDER (SERLOK / KONFIRMASI ORDER / ORDER JADI) —
+    // pengganti payment gateway. Customer kirim kata kunci → paksa agent buat
+    // order dari produk yang sudah dibahas di riwayat percakapan.
+    if (detectOrderTrigger(body) && agentAllowsAction(agent, "create_order")) {
+      // 08 Sep 2026: kalau pesan trigger tidak memuat nama produk (mis. hanya
+      // "serlok"), cari produk dari RIWAYAT percakapan supaya order tetap dibuat.
+      if (!extraContext.includes("Katalog produk dari database")) {
+        const histBody = historyRows
+          .filter((r) => r.direction === "in")
+          .map((r) => String(r.body))
+          .join(" ")
+          .slice(-800);
+        if (histBody.trim()) {
+          const histCtx = buildExtraContext(db, agent, histBody, customerId);
+          if (histCtx.includes("Katalog produk dari database")) {
+            extraContext = histCtx + "\n\n" + extraContext;
+          }
+        }
+      }
+      extraContext +=
+        "\n\n[TRIGGER ORDER DITERIMA] Customer baru mengirim kata kunci konfirmasi order " +
+        "(SERLOK/KONFIRMASI ORDER/ORDER JADI). Pesanan dianggap RESMI. " +
+        "SEKARANG tulis baris ORDER: <nama produk persis dari katalog>|<jumlah> untuk produk " +
+        "yang sudah dibahas di percakapan ini. Jika alamat pengiriman belum ada, minta alamat " +
+        "lengkap customer dulu (tulis ALAMAT: <alamat> setelah customer memberikannya).";
+    }
+
+    const provider = String(agent.provider ?? "deepseek") as AiProviderId;
+    const model = String(agent.model ?? "").trim() || providerModels(provider)[0];
+    const system = buildAgentSystemPrompt(agent, customerName, extraContext);
+
+    // Indikator mengetik biar terasa manusia (tidak fatal kalau gagal).
+    void sendTyping(deviceId, fromJid);
+
+    // 29 Agu 2026: pesan media (foto/audio/PDF) → download → proses multimodal.
+    // 30 Agu 2026: audio & PDF diproses GEMINI (satu-satunya yg support inline
+    // audio/pdf); foto tetap provider agent; semua fallback ke chat teks.
+    let reply: string | null = null;
+    const isImage = info?.kind === "image";
+    const isAudio = info?.kind === "audio";
+    const isDoc = info?.kind === "document";
+    if ((isImage || isAudio || isDoc) && rawMsg) {
+      try {
+        const sock = sockets.get(deviceId) as unknown as {
+          downloadMediaMessage?: (
+            m: unknown,
+            t?: string,
+            o?: Record<string, unknown>,
+            p?: Record<string, unknown>
+          ) => Promise<Buffer>;
+        } | null;
+        if (!sock?.downloadMediaMessage) throw new Error("socket tidak siap");
+        const buffer = await sock.downloadMediaMessage(rawMsg, "buffer", {}, {});
+        if (!buffer || buffer.length === 0) throw new Error("media kosong");
+        const fallbackMime = isImage
+          ? "image/jpeg"
+          : isAudio
+            ? "audio/ogg; codecs=opus"
+            : "application/pdf";
+        const mediaList: VisionImage[] = [
+          { data: buffer.toString("base64"), mediaType: info?.media?.mediaType || fallbackMime },
+        ];
+        // Audio & PDF: paksa Gemini (multimodal) kalau provider agent bukan Gemini.
+        let mediaProvider = provider as AiProviderId;
+        let mediaModel = model;
+        if (!isImage && provider !== "gemini") {
+          mediaProvider = "gemini";
+          mediaModel = "gemini-3.1-flash-lite";
+        }
+        const mediaPrompt = isAudio
+          ? `Transkripsi pesan suara ini, lalu balas sesuai peranmu (${String(agent.name ?? "AI")} iKARAL). Jika audio tidak jelas, minta kirim ulang via teks.`
+          : isDoc
+            ? `Baca dokumen/PDF ini, rangkum poin penting, lalu balas sesuai peranmu (${String(agent.name ?? "AI")} iKARAL). Jika tidak terbaca, minta kirim teks.`
+            : body;
+        // Peran agent (29 Agu 2026): gambar diproses oleh MODEL AGENT masing-masing
+        // (Nevra/openai = vision produk; iKiko/deepseek = OCR nota/struk).
+        reply = await callVision(
+          mediaProvider,
+          mediaModel,
+          system,
+          mediaPrompt,
+          mediaList,
+          600,
+          0.3
+        ).catch(() => null);
+      } catch {
+        reply = null;
+      }
+    }
+    if (reply === null) {
+      reply = await callChat(provider, model, system, body, 400, 0.7, history).catch(
+        () => null
+      );
+      // 30 Agu 2026: retry 1x — balasan kosong sering transient.
+      if (reply === null) {
+        await new Promise((r) => setTimeout(r, 800));
+        reply = await callChat(provider, model, system, body, 400, 0.7, history).catch(
+          () => null
+        );
+      }
+      // 30 Agu 2026: FALLBACK — provider utama gagal → coba DeepSeek.
+      if (reply === null && provider !== "deepseek") {
+        const fbModel = providerModels("deepseek")[0] || "deepseek-chat";
+        reply = await callChat("deepseek", fbModel, system, body, 400, 0.7, history).catch(
+          () => null
+        );
+      }
+      // 04 Sep 2026: FALLBACK #2 — DeepSeek reasoning kadang balas kosong
+      // (4x ai_no_response). Coba Gemini flash-lite biar customer tetap dibalas.
+      if (reply === null && provider === "deepseek") {
+        reply = await callChat("gemini", "gemini-3.1-flash-lite", system, body, 400, 0.7, history).catch(
+          () => null
+        );
+      }
+    }
+    // 29 Agu 2026: AI gagal membalas pesan teks → alarm bot Telegram (Kapten
+    // diminta ambil alih). Khusus foto tetap ada fallback sopan di bawah.
+    if (reply === null && !isImage) {
+      logAutoReply("ai-fail", convoId, body, deviceId, `${provider}/${model}`);
+      try {
+        monitorEvent(
+          "ai_no_response",
+          `🤖 AI TIDAK MERESPON: ${customerName}`,
+          `Pesan: "${body.slice(0, 120)}" — model ${provider}/${model} gagal menghasilkan balasan.`,
+          { customerId, convoId, deviceId, provider, model, body: body.slice(0, 300) }
+        );
+      } catch { /* ignore */ }
+    }
+    if (isImage && !reply) {
+      reply =
+        "Maaf kak, foto kamu belum bisa saya lihat di sistem 🙏 Bisa tolong ketikkan keterangannya (mis. jenis kerusakan atau nama produk) supaya saya bantu?";
+    }
+    const rawText = reply ? String(reply).trim() : "";
+    let { cleanText, orderDirective, addressDirective, imageDirectives } = extractOrderDirective(rawText);
+    // 08 Sep 2026: trigger diterima tapi model belum menulis ORDER: → paksa sekali
+    // (bug nyata: customer kirim "sharlok" malah diminta ulang kata kunci).
+    if (detectOrderTrigger(body) && agentAllowsAction(agent, "create_order") && !orderDirective && reply) {
+      const forcePrompt =
+        "\n[PERINTAH SISTEM] Kamu MENERIMA kata kunci konfirmasi order (SERLOK/ORDER JADI/KONFIRMASI ORDER). " +
+        "Tulis SEKARANG baris baru di akhir balasanmu:\nORDER: <nama produk persis dari katalog di atas>|<jumlah>\n" +
+        "Tanpa alasan lain, tanpa meminta pelanggan mengulang kata kunci.";
+      const forced = await callChat(provider, model, system + forcePrompt, body, 400, 0.3, history).catch(() => null);
+      if (forced) {
+        const ex2 = extractOrderDirective(String(forced));
+        if (ex2.orderDirective) {
+          reply = forced;
+          cleanText = ex2.cleanText;
+          orderDirective = ex2.orderDirective;
+          addressDirective = ex2.addressDirective;
+          imageDirectives = ex2.imageDirectives;
+        }
+      }
+    }
+    if (!cleanText && !orderDirective && !addressDirective && imageDirectives.length === 0) return;
+
+    // 29 Agu 2026: LAPISAN KEAMANAN — agent tidak boleh bocorkan modal/margin/untung.
+    let finalText = cleanText;
+    if (/\b(modal|margin|harga beli|keuntungan|untung toko|cost)\b/i.test(finalText)) {
+      finalText =
+        "Maaf kak, untuk harga modal & margin itu rahasia toko ya 😊 yang pasti harga yang saya kasih sudah terbaik.";
+    }
+
+    // F1: catat kuota harga kalau balasan menyebut harga (Rp...) untuk kategori tsb.
+    if (quotaCategory && /\bRp\s?[\d.,]+/.test(rawText)) {
+      incPriceQuota(db, customerId, quotaCategory);
+    }
+
+    // Tunggu socket benar-benar connected, baru kirim.
+    const ready = await waitForDeviceConnected(deviceId, 5000);
+    if (!ready) return;
+
+    let sentAny = false;
+    let lastText = "";
+    if (finalText) {
+      const sent = await sendTextMessage(deviceId, fromJid, finalText);
+      if (sent) {
+        persistOutMessage(db, convoId, finalText, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+        sentAny = true;
+        lastText = finalText;
+      }
+    }
+
+    // 24 Agu 2026: GAMBAR PRODUK — AI minta kirim foto produk (direktif GAMBAR:).
+    // 04 Sep 2026: kalau produk TIDAK punya foto, kirim penjelasan jujur — jangan diam
+    // (sebelumnya AI sudah mengaku "gambar terkirim" padahal tidak ada foto terkirim).
+    const dataAccess = getAgentDataAccess(String(agent.id ?? ""));
+    if (imageDirectives.length > 0 && dataAccess.product_media) {
+      for (const imgName of imageDirectives) {
+        const prod = findProduct(db, imgName, {
+          ...getAgentProductScope(String(agent.id ?? "")),
+        });
+        if (!prod) continue;
+        if (!prod.image) {
+          const noImg = `Maaf kak, untuk foto ${String(prod.name)} saat ini belum tersedia di sistem kami 🙏 Info lengkapnya bisa saya jelaskan lewat chat ya.`;
+          const sentN = await sendTextMessage(deviceId, fromJid, noImg);
+          if (sentN) {
+            persistOutMessage(db, convoId, noImg, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+            sentAny = true;
+            lastText = lastText || noImg;
+          }
+          continue;
+        }
+        const ok = await sendProductImage(deviceId, fromJid, String(prod.image), String(prod.name));
+        if (ok) {
+          persistOutMessage(db, convoId, `📷 ${String(prod.name)}`, String(agent.name ?? "AI"), deviceId, "image", String(agent.id ?? ""));
+          sentAny = true;
+          lastText = lastText || `📷 ${String(prod.name)}`;
+        } else {
+          const noImg2 = `Maaf kak, foto ${String(prod.name)} gagal terkirim 🙏 Info lengkapnya bisa saya jelaskan lewat chat ya.`;
+          const sentN2 = await sendTextMessage(deviceId, fromJid, noImg2);
+          if (sentN2) {
+            persistOutMessage(db, convoId, noImg2, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+            sentAny = true;
+            lastText = lastText || noImg2;
+          }
+        }
+      }
+    }
+
+    // Aksi nyata: AI minta buat order → eksekusi di sistem (bukan teks AI).
+    if (orderDirective && agentAllowsAction(agent, "create_order")) {
+      const orderMsg = tryCreateOrderFromAi(db, customerId, orderDirective.name, orderDirective.qty, deviceId, getAgentProductScope(String(agent.id ?? "")));
+      const ok = await sendTextMessage(deviceId, fromJid, orderMsg);
+      if (ok) {
+        persistOutMessage(db, convoId, orderMsg, String(agent.name ?? "AI"), deviceId, "order", String(agent.id ?? ""));
+        sentAny = true;
+        lastText = orderMsg;
+      }
+      // 29 Agu 2026: kirim NOTA PNG ke customer (bisa dibuka di WA & aplikasi,
+      // siap print thermal 79mm) — bukan PDF, sesuai permintaan Kapten.
+      try {
+        const order = db
+          .prepare(`SELECT * FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 1`)
+          .get(customerId) as Record<string, unknown> | undefined;
+        if (order) {
+          const cust = db
+            .prepare(`SELECT * FROM customers WHERE id = ?`)
+            .get(customerId) as Record<string, unknown> | undefined;
+          const { buildNotaPdf } = await import("./nota");
+          const items = (JSON.parse(String(order.items ?? "[]")) as {
+            productName?: string;
+            qty?: number;
+            price?: number;
+          }[]).map((i) => ({
+            productName: String(i.productName ?? ""),
+            qty: Number(i.qty ?? 0),
+            price: Number(i.price ?? 0),
+          }));
+          const pdf = await buildNotaPdf({
+            code: String(order.code ?? ""),
+            createdAt: String(order.created_at ?? ""),
+            items,
+            subtotal: Number(order.subtotal ?? 0),
+            shipping: Number(order.shipping ?? 0),
+            discount: Number(order.discount ?? 0),
+            total: Number(order.total ?? 0),
+            paymentMethod: String(order.payment_method ?? "cod"),
+            status: String(order.status ?? ""),
+            customer: cust
+              ? {
+                  name: String(cust.name ?? ""),
+                  wa: String(cust.wa ?? ""),
+                  address: String(cust.address ?? ""),
+                }
+              : undefined,
+            storeName: String(settings?.store_name ?? "iKARAL"),
+          });
+          const sock2 = sockets.get(deviceId) as unknown as {
+            sendMessage?: (
+              jid: string,
+              content: { document?: Buffer; fileName?: string; mimetype?: string; caption?: string }
+            ) => Promise<unknown>;
+          } | null;
+          if (sock2?.sendMessage && pdf && pdf.length) {
+            await sock2.sendMessage(fromJid, {
+              document: pdf,
+              fileName: `Nota-${String(order.code ?? "").replace(/[^a-zA-Z0-9-]/g, "")}.pdf`,
+              mimetype: "application/pdf",
+              caption: `📄 Nota ${String(order.code ?? "")} — iKARAL. Simpan ya kak 😊`,
+            });
+          }
+        }
+      } catch { /* nota opsional */ }
+    }
+    // F2 (23 Agu): simpan alamat kalau pelanggan mengirimkannya (direktif ALAMAT:).
+    // 04 Sep 2026: tolak alamat toko/penjemputan — jangan sampai jadi alamat kirim customer.
+    if (addressDirective && !isStoreAddress(db, addressDirective) && saveCustomerAddress(db, customerId, addressDirective)) {
+      const addrMsg = `✅ Alamat sudah saya catat ya kak:\n${addressDirective}`;
+      const ready2 = await waitForDeviceConnected(deviceId, 5000);
+      if (ready2) {
+        const sentA = await sendTextMessage(deviceId, fromJid, addrMsg);
+        if (sentA) {
+          persistOutMessage(db, convoId, addrMsg, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+          sentAny = true;
+          lastText = addrMsg;
+        }
+      }
+    }
+    if (!sentAny) return;
+
+    db.prepare(
+      `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+    ).run(lastText, new Date().toISOString(), convoId);
+  } catch {
+    /* auto-reply tidak boleh mengganggu alur pesan */
+  }
+}
+
+/** Simpan pesan keluar (AI/human) ke percakapan. */
+function persistOutMessage(
+  db: ReturnType<typeof getDb>,
+  convoId: string,
+  text: string,
+  sender: string,
+  deviceId: string,
+  kind = "text",
+  agentId = ""
+) {
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO messages (id, conversation_id, direction, body, sender, kind, created_at, agent_id, device_id)
+     VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?)`
+  ).run(`msg_${Math.random().toString(36).slice(2, 10)}`, convoId, text, sender, kind, now, agentId || null, deviceId);
+}
+
+/** Indikator mengetik WA (best-effort). */
+async function sendTyping(deviceId: string, jid: string) {
+  try {
+    const sock = sockets.get(deviceId);
+    if (sock) await sock.sendPresenceUpdate("composing", jid);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Cek jadwal kerja agent (schedule JSON + timezone). Kosong = selalu aktif. */
+function isWithinAgentSchedule(agent: Record<string, unknown>): boolean {
+  let sched: unknown[] = [];
+  try {
+    const raw = JSON.parse(String(agent.schedule ?? "[]"));
+    if (Array.isArray(raw)) sched = raw;
+  } catch {
+    return true;
+  }
+  if (!sched.length) return true;
+  const tz = String(agent.timezone ?? "Asia/Makassar");
+  const now = nowInTimezone(tz);
+  const dayNames = ["minggu", "senin", "selasa", "rabu", "kamis", "jumat", "sabtu"];
+  return sched.some((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const e = entry as Record<string, unknown>;
+    const days = e.day ?? e.days;
+    let dayMatch = false;
+    if (Array.isArray(days)) {
+      dayMatch = days.some(
+        (d) =>
+          d === now.day ||
+          ["everyday", "setiap hari", "all", "semua"].includes(String(d).toLowerCase()) ||
+          String(d).toLowerCase() === dayNames[now.day]
+      );
+    } else if (days === undefined || days === null || days === "") {
+      dayMatch = true;
+    } else if (["everyday", "setiap hari", "all", "semua"].includes(String(days).toLowerCase())) {
+      dayMatch = true;
+    } else {
+      dayMatch = days === now.day || String(days).toLowerCase() === dayNames[now.day];
+    }
+    if (!dayMatch) return false;
+    const start = String(e.start ?? "").trim();
+    const end = String(e.end ?? "").trim();
+    if (!start || !end) return true;
+    const sMin = hhmmToMin(start);
+    const eMin = hhmmToMin(end);
+    // 29 Agu 2026: start == end (mis. 00:00-00:00) → 24 jam penuh (agent 24/7).
+    if (sMin === eMin) return true;
+    // Rentang normal (start < end) vs lintas tengah malam (start > end, mis. 22:00-02:00).
+    if (eMin > sMin) return now.minutes >= sMin && now.minutes <= eMin;
+    return now.minutes >= sMin || now.minutes <= eMin;
+  });
+}
+
+function hhmmToMin(hhmm: string): number {
+  const m = hhmm.match(/^(\d{1,2})[:.](\d{2})$/);
+  if (!m) return 0;
+  return Number(m[1]) * 60 + Number(m[2]);
+}
+
+function nowInTimezone(tz: string): { day: number; minutes: number } {
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: tz,
+      hour12: false,
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).formatToParts(new Date());
+    const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    const dayMap: Record<string, number> = {
+      Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
+    };
+    return {
+      day: dayMap[get("weekday")] ?? 0,
+      minutes: Number(get("hour")) * 60 + Number(get("minute")),
+    };
+  } catch {
+    const d = new Date();
+    return { day: d.getDay(), minutes: d.getHours() * 60 + d.getMinutes() };
+  }
+}
+
+/** Deteksi kata komplain/emosi (escalation_rules: array {trigger, threshold}) →
+ *  hentikan AI, serahkan ke manusia. Kata bawaan selalu dicek. */
+function detectEscalation(agent: Record<string, unknown>, body: string): boolean {
+  const base = [
+    "komplain", "kecewa", "penipu", "nipu", "scam", "refund", "bego", "bodoh",
+    "tolol", "sial", "palsu", "garansi bohong", "lapor polisi", "bintang 1",
+  ];
+  const lower = body.toLowerCase();
+  for (const k of base) {
+    if (k && lower.includes(k.toLowerCase())) return true;
+  }
+  let rules: { trigger?: unknown; threshold?: unknown }[] = [];
+  try {
+    const raw = JSON.parse(String(agent.escalation_rules ?? "[]"));
+    if (Array.isArray(raw)) rules = raw as { trigger?: unknown; threshold?: unknown }[];
+  } catch {
+    rules = [];
+  }
+  for (const r of rules) {
+    const trig = String(r.trigger ?? "").trim().toLowerCase();
+    if (!trig) continue;
+    const re = new RegExp(trig.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "g");
+    const count = (lower.match(re) ?? []).length;
+    const threshold = Math.max(1, Number(r.threshold ?? 1) || 1);
+    if (count >= threshold) return true;
+  }
+  return false;
+}
+
+/** Cek aksi diizinkan (allowed_actions). Kosong = semua diizinkan. */
+// Alias aksi: samakan nama aksi (Indonesia/Inggris) supaya pengecekan izin tidak gagal
+// (bug: form menyimpan "buat_order" tapi kode cek "create_order" -> order tidak pernah dibuat).
+const ACTION_ALIASES: Record<string, string[]> = {
+  create_order: ["create_order", "buat_order"],
+  buat_order: ["create_order", "buat_order"],
+  check_stock: ["check_stock", "cek_stok"],
+  cek_stok: ["check_stock", "cek_stok"],
+  kirim_katalog: ["kirim_katalog", "send_catalog"],
+  send_catalog: ["kirim_katalog", "send_catalog"],
+  kirim_notifikasi: ["kirim_notifikasi", "send_notification"],
+  send_notification: ["kirim_notifikasi", "send_notification"],
+  tag_customer: ["tag_customer"],
+  panggil_webhook: ["panggil_webhook", "call_webhook"],
+  call_webhook: ["panggil_webhook", "call_webhook"],
+};
+
+function agentAllowsAction(agent: Record<string, unknown>, action: string): boolean {
+  let acts: string[] = [];
+  try {
+    const raw = JSON.parse(String(agent.allowed_actions ?? "[]"));
+    if (Array.isArray(raw)) acts = raw.map(String);
+  } catch {
+    acts = [];
+  }
+  if (!acts.length) return true;
+  const allowed = new Set<string>();
+  for (const a of acts) {
+    allowed.add(a);
+    for (const alias of ACTION_ALIASES[a] ?? []) allowed.add(alias);
+  }
+  return allowed.has(action);
+}
+
+/** Konteks ekstra untuk prompt: katalog produk live (discope + query) & riwayat order. */
+export function buildExtraContext(
+  db: ReturnType<typeof getDb>,
+  agent: Record<string, unknown>,
+  body: string,
+  customerId: string
+): string {
+  const lines: string[] = [];
+  const dataAccess = getAgentDataAccess(String(agent.id ?? ""));
+
+  // product_scope (UI): {mode:'all'|'categories'|'products', categories:[], productIds:[], excludeCategories:[]}
+  // 08 Sep 2026: excludeCategories = kategori yang TIDAK boleh tampil ke AI
+  // (perintah Kapten: sparepart iPhone disembunyikan dari katalog sales).
+  let scopeMode = "all";
+  let scopeCategories: string[] = [];
+  let scopeProductIds: string[] = [];
+  let excludeCategories: string[] = [];
+  try {
+    const raw = JSON.parse(String(agent.product_scope ?? "{}"));
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      scopeMode = String(raw.mode ?? "all").toLowerCase();
+      if (Array.isArray(raw.categories)) scopeCategories = raw.categories.map(String);
+      if (Array.isArray(raw.productIds)) scopeProductIds = raw.productIds.map(String);
+      if (Array.isArray(raw.excludeCategories)) excludeCategories = raw.excludeCategories.map(String);
+    }
+  } catch {
+    scopeMode = "all";
+  }
+  const priceSource = String(agent.price_source ?? "catalog");
+
+  let products = db
+    .prepare(
+      `SELECT id, name, price, stock, unit, category, variant_group FROM products WHERE active = 1 ORDER BY sold DESC, name`
+    )
+    .all() as { id: string; name: string; price: number; stock: number; unit: string; category: string; variant_group?: string }[];
+
+  if (!dataAccess.catalog_master) products = [];
+
+  if (scopeMode === "categories") {
+    const catScope = scopeCategories.map((s) => s.toLowerCase());
+    products = products.filter((p) => catScope.includes(p.category.toLowerCase()));
+  } else if (scopeMode === "products") {
+    products = products.filter((p) => scopeProductIds.includes(p.id));
+  }
+  // 08 Sep 2026: sembunyikan kategori terlarang (mis. sparepart iPhone dari katalog sales).
+  if (excludeCategories.length) {
+    const ex = new Set(excludeCategories.map((s) => s.toLowerCase()));
+    products = products.filter((p) => !ex.has(p.category.toLowerCase()));
+  }
+
+  // Kalau pelanggan menyebut kata spesifik, fokuskan katalog ke yang relevan.
+  // 29 Agu 2026: diganti PENCARIAN FUZZY (nama tak harus persis + kategori + pola model).
+  const ranked = rankProducts(products as unknown as import("./fuzzy").ProductRow[], body);
+  if (ranked.length) {
+    let picked = ranked.slice(0, 15).map((r) => r.product as (typeof products)[number]);
+    const groups = new Set(
+      picked.map((p) => String((p as Record<string, unknown>).variant_group ?? "").trim()).filter(Boolean)
+    );
+    if (groups.size > 0) {
+      const extra = products.filter(
+        (p) =>
+          groups.has(String((p as Record<string, unknown>).variant_group ?? "").trim()) &&
+          !picked.some((m) => m.id === p.id)
+      );
+      picked = [...picked, ...extra];
+    }
+    picked.sort((a, b) => Number(a.price) - Number(b.price));
+    products = picked;
+  } else if (/(katalog|daftar harga|produk apa saja|list barang|daftar barang)/i.test(body)) {
+    // Tanya umum soal katalog → tampilkan produk terlaris (bukan 50 barang acak).
+    // Baris sudah terurut sold DESC dari query — cukup ambil 20 teratas.
+    products = products.slice(0, 20);
+  } else {
+    // Tidak ada sinyal produk → jangan kasih katalog asal (anti hallucinate).
+    products = [];
+  }
+
+  if (priceSource === "catalog" && products.length) {
+    const catalogLines = products.map((p) =>
+      priceSource === "catalog"
+        ? `- ${p.name} — Rp${p.price}/${p.unit || "pcs"} (stok: ${p.stock})`
+        : `- ${p.name} (stok: ${p.stock})`
+    );
+    lines.push(
+      `Katalog produk dari database (jawab harga/stok HANYA dari daftar ini, JANGAN mengarang harga):\n${catalogLines.join("\n")}`
+    );
+  } else if (priceSource === "catalog" && dataAccess.catalog_master) {
+    lines.push(
+      "Tidak ada produk yang COCOK ditemukan untuk pesan ini. JANGAN menyebut harga apa pun, " +
+      "JANGAN MENGARANG status stok ('kosong', 'tidak tersedia', 'habis', 'belum masuk') — kamu TIDAK tahu data itu. " +
+      "Jawab jujur: 'Sebentar ya kak, saya cek dulu ke admin,' lalu arahkan ke admin. " +
+      "JANGAN sekali-kali mengarang jawaban tentang ketersediaan produk."
+    );
+  }
+
+  // Riwayat order pelanggan (untuk pertanyaan "status pesanan saya").
+  const orders = db
+    .prepare(
+      `SELECT code, status, total, created_at FROM orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 3`
+    )
+    .all(customerId) as { code: string; status: string; total: number; created_at: string }[];
+  if (orders.length) {
+    lines.push(
+      `Pesanan pelanggan ini:\n${orders
+        .map((o) => `- ${o.code} — status: ${o.status}, total: Rp${o.total} (${o.created_at})`)
+        .join("\n")}`
+    );
+  }
+
+  // 08 Sep 2026: MEMORI JANGKA PANJANG customer — sapaan kerinduan utk pelanggan lama.
+  const mem = db
+    .prepare(
+      `SELECT message_count, order_count, last_intent, intent_kind, days_since_prev FROM customer_memories WHERE customer_id = ?`
+    )
+    .get(customerId) as
+    | { message_count: number; order_count: number; last_intent: string; intent_kind: string; days_since_prev: number }
+    | undefined;
+  if (mem && Number(mem.message_count) > 1) {
+    const intentLabel = String(mem.last_intent ?? "")
+      .replace("tanya_harga", "tanya harga")
+      .replace("tanya_stok", "tanya stok");
+    const days = Number(mem.days_since_prev ?? 0);
+    lines.push(
+      `MEMORI PELANGGAN LAMA: sudah chat ${Number(mem.message_count)}x sebelumnya` +
+        (Number(mem.order_count) > 0 ? `, pernah order ${Number(mem.order_count)}x` : "") +
+        `, minat terakhir: ${intentLabel || "-"}${mem.intent_kind ? ` (${mem.intent_kind})` : ""}.` +
+        (days >= 3
+          ? ` Sudah ${days} hari tidak chat — SAPA DENGAN KERINDUAN RINGAN yang alami (mis. "Wah, lama tidak chat kak 😊 apa kabar?") lalu tanya kebutuhannya sekarang.`
+          : ` Ini percakapan lanjutan — jangan menyapa seperti customer baru.`)
+    );
+  }
+
+  return lines.join("\n\n");
+}
+
+/** Kata kunci pencarian dari teks pelanggan (kata >2 huruf, terpanjang dulu). */
+function extractKeywords(body: string): string[] {
+  const stop = new Set([
+    "berapa", "harga", "harga nya", "stok", "ada", "tidak", "beli", "mau", "ingin",
+    "pesan", "order", "kak", "bang", "min", "gan", "halo", "hai", "selamat", "siang",
+    "pagi", "malam", "sore", "apakah", "yang", "untuk", "dengan", "saya", "bisa",
+  ]);
+  return String(body)
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !stop.has(w))
+    .sort((a, b) => b.length - a.length)
+    .slice(0, 3);
+}
+
+/** Ambil direktif ORDER dari jawaban AI: "ORDER: <nama>|<qty>" */
+/** 08 Sep 2026: ekstrak nomor service dari pesan customer (utk cek status live). */
+function extractServiceCode(text: string): string {
+  const t = String(text ?? "");
+  const m = t.match(/\bSVC[- ]?\d{4,}[- ]?\d+\b/i);
+  if (m) return m[0].replace(/\s+/g, "");
+  const m2 = t.match(/(?:nomor|no\.?|kode|nota)\s*(?:service|servis)?\s*[:=\s-]+\s*([A-Za-z0-9-]{5,})/i);
+  if (m2) return m2[1].toUpperCase();
+  return "";
+}
+/** Deteksi kata kunci konfirmasi order (pengganti payment gateway) — 30 Agu 2026.
+ *  04 Sep 2026: toleran typo — pelanggan sering menulis "sharlok/sherlok/syarlok/sarlok". */
+function detectOrderTrigger(text: string): boolean {
+  const t = String(text ?? "").toLowerCase();
+  if (/(konfirmasi\s*(order|pesanan)|order\s*jadi|pesanan\s*jadi)/i.test(t)) return true;
+  const norm = t.replace(/[hy]/g, "").replace(/[^a-z0-9\s]/g, " ");
+  return /\bs[ae]rl[o0]k\b/.test(norm);
+}
+
+function extractOrderDirective(text: string): {
+  cleanText: string;
+  orderDirective: { name: string; qty: number } | null;
+  addressDirective: string | null;
+  imageDirectives: string[];
+} {
+  const m = text.match(/ORDER\s*:\s*([^|\n]+)\s*\|\s*(\d+)/i);
+  const am = text.match(/ALAMAT\s*:\s*(.+)/i);
+  const imgs = [...text.matchAll(/^GAMBAR\s*:\s*(.+)$/gim)].map((x) => x[1].trim()).filter(Boolean);
+  let clean = text;
+  if (m) clean = clean.replace(m[0], "");
+  if (am) clean = clean.replace(am[0], "");
+  for (const imgLine of imgs) {
+    clean = clean.replace(new RegExp(`^GAMBAR\\s*:\\s*${imgLine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "gim"), "");
+  }
+  return {
+    cleanText: clean.trim(),
+    orderDirective: m
+      ? { name: m[1].trim(), qty: Math.max(1, Math.min(99, Number(m[2]) || 1)) }
+      : null,
+    addressDirective: am ? am[1].trim() : null,
+    imageDirectives: imgs,
+  };
+}
+
+/** Cari produk paling cocok dengan nama yang disebut (exact → contains → kata). */
+function findProduct(
+  db: ReturnType<typeof getDb>,
+  name: string,
+  scope?: AgentProductScope
+): Record<string, unknown> | undefined {
+  // Jangan gunakan SELECT * di jalur AI/order: cost dan kolom internal lain
+  // tidak diperlukan untuk pencarian produk atau pembuatan order.
+  const all = db.prepare(`SELECT id, sku, name, price, stock, unit, category, image, variant_group FROM products WHERE active = 1`).all() as Record<
+    string,
+    unknown
+  >[];
+  const scoped = scope ? all.filter((product) => productIsInAgentScope(product, scope)) : all;
+  if (!scoped.length) return undefined;
+  // 29 Agu 2026: pencocokan fuzzy (nama mendekati + kategori) — skor minimal 5.
+  const ranked = rankProducts(scoped as unknown as import("./fuzzy").ProductRow[], name);
+  const top = ranked[0];
+  return top && top.score >= 5 ? (top.product as unknown as Record<string, unknown>) : undefined;
+}
+
+/** Buat order dari direktif AI → kembalikan teks konfirmasi untuk dikirim ke WA. */
+function tryCreateOrderFromAi(
+  db: ReturnType<typeof getDb>,
+  customerId: string,
+  name: string,
+  qty: number,
+  deviceId = "",
+  scope?: AgentProductScope
+): string {
+  const p = findProduct(db, name, scope);
+  if (!p) {
+    return `Maaf, produk "${name}" tidak ditemukan di katalog. Admin akan bantu. Ketik "admin" untuk lanjut dengan manusia.`;
+  }
+  const price = Number(p.price ?? 0);
+  const stock = Number(p.stock ?? 0);
+  if (stock <= 0) {
+    return `${p.name} sedang kosong. Admin akan bantu carikan solusi — ketik "admin".`;
+  }
+  const effQty = Math.min(qty, stock);
+  const subtotal = price * effQty;
+  const shipping = subtotal > 150000 ? 0 : 12000;
+  const total = subtotal + shipping;
+  const id = `ord_${Math.random().toString(36).slice(2, 10)}`;
+  const code = nextInvoiceCode(db);
+  const now = new Date().toISOString();
+  // 31 Agu 2026: catat nomor WA asal order (dari device pesan masuk; fallback device customer).
+  const custDevice = db
+    .prepare(`SELECT device_id FROM customers WHERE id = ?`)
+    .get(customerId) as { device_id?: string } | undefined;
+  // 21 Agu 2026: sistem pembayaran toko = COD via kurir ojol (ojol bayar duluan
+  // ke toko saat pickup). Order AI langsung status 'created' + payment_method 'cod'.
+  db.prepare(
+    `INSERT INTO orders (id, code, customer_id, items, subtotal, shipping, discount, total, status, payment_method, payment_url, source, assigned_agent_id, created_at, paid_at, expired_at, device_id)
+     VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'created', 'cod', '', 'chat_ai', NULL, ?, NULL, NULL, ?)`
+  ).run(
+    id,
+    code,
+    customerId,
+    JSON.stringify([{ productId: String(p.id), productName: String(p.name), price, qty: effQty }]),
+    subtotal,
+    shipping,
+    total,
+    now,
+    deviceId || String(custDevice?.device_id ?? "")
+  );
+  db.prepare(`UPDATE customers SET last_activity = ? WHERE id = ?`).run(now, customerId);
+  // 08 Sep 2026: potong stok & tambah sold saat order dibuat (perintah Kapten).
+  try {
+    db.prepare(`UPDATE products SET stock = MAX(0, stock - ?), sold = sold + ? WHERE id = ?`).run(effQty, effQty, String(p.id));
+  } catch { /* stok aman */ }
+  // 08 Sep 2026: alert Telegram utk SETIAP order masuk (admin siapkan barang) —
+  // sebelumnya hanya order ≥ 500rb. Perintah Kapten.
+  try {
+    const cust = db.prepare(`SELECT name FROM customers WHERE id = ?`).get(customerId) as
+      | { name?: string }
+      | undefined;
+    monitorEvent(
+      "order_created",
+      `🛒 ORDER BARU ${code}`,
+      `Rp${total.toLocaleString("id-ID")} · ${String(p.name)} x${effQty} · ${String(cust?.name ?? "")}`,
+      { code, total, product: String(p.name), qty: effQty, customerId, deviceId }
+    );
+  } catch { /* ignore */ }
+  // Bot Telegram: order besar dari AI (≥ Rp 500rb) — layak perhatian CS.
+  try {
+    if (total >= 500000) {
+      const cust = db.prepare(`SELECT name FROM customers WHERE id = ?`).get(customerId) as
+        | { name?: string }
+        | undefined;
+      monitorEvent(
+        "order_big",
+        `💰 Order Besar ${code}`,
+        `Rp${total.toLocaleString("id-ID")} · ${String(p.name)} x${effQty} · ${String(cust?.name ?? "")}`,
+        { code, total, product: String(p.name), qty: effQty, customerId }
+      );
+    }
+  } catch { /* ignore */ }
+  // F3 (23 Agu): buat payment QRIS manual (mode tanpa gateway) kalau toko
+  // sudah set QRIS statis di Pengaturan — info dikirim bersama konfirmasi order.
+  try {
+    const { createManualQrisPayment } = require("./payment") as typeof import("./payment");
+    createManualQrisPayment(id, total);
+  } catch {
+    /* payment opsional */
+  }
+  const cAddr = db.prepare(`SELECT address FROM customers WHERE id = ?`).get(customerId) as
+    | { address?: string }
+    | undefined;
+  let msg = (
+    `✅ Order dibuat (COD):\n` +
+    `Kode: ${code}\n` +
+    `${p.name} x${effQty}\n` +
+    `Subtotal: Rp${subtotal.toLocaleString("id-ID")}\n` +
+    `Ongkir ojol (estimasi): Rp${shipping.toLocaleString("id-ID")}\n` +
+    `Total: Rp${total.toLocaleString("id-ID")}\n\n` +
+    `Pembayaran COD — bayar saat barang diterima dari kurir. Kurir kami akan antar pesanan ini, mohon ditunggu. Balas "status pesanan" kapan saja untuk cek.`
+  );
+  if (!cAddr || !String(cAddr.address ?? "").trim()) {
+    msg += `\n\n📍 Mohon kirim alamat lengkap kamu ya kak (jalan, kelurahan, kecamatan, kota) biar kurir bisa antar pesanan.`;
+  }
+  // Info QRIS (kalau toko punya QRIS statis) — pelanggan bisa bayar non-tunai.
+  try {
+    const { getPaymentsByOrder } = require("./payment") as typeof import("./payment");
+    const pays = getPaymentsByOrder(id);
+    const q = pays.find((x: { method: string; qrUrl: string; status: string }) => x.method === "qris" && x.qrUrl && x.status === "pending");
+    if (q) {
+      msg += `\n\n💳 Bisa juga bayar via QRIS:\n${q.qrUrl}\nKalau sudah bayar, balas \"sudah bayar\" ya kak 🙏`;
+    }
+  } catch {
+    /* opsional */
+  }
+  return msg;
+}
+
+function nextInvoiceCode(db: ReturnType<typeof getDb>): string {
+  const now = new Date();
+  const prefix = `INV-${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}`;
+  const row = db
+    .prepare(`SELECT code FROM orders WHERE code LIKE ? ORDER BY code DESC LIMIT 1`)
+    .get(`${prefix}-%`) as { code: string } | undefined;
+  let seq = 1;
+  if (row) {
+    const m = row.code.match(/-(\d+)$/);
+    if (m) seq = Number(m[1]) + 1;
+  }
+  return `${prefix}-${String(seq).padStart(5, "0")}`;
+}
+
+export function buildAgentSystemPrompt(
+  agent: Record<string, unknown>,
+  customerName: string,
+  extraContext = ""
+): string {
+  const parts: string[] = [];
+  const dataAccess = getAgentDataAccess(String(agent.id ?? ""));
+  if (agent.base_prompt) parts.push(String(agent.base_prompt));
+  // 08 Sep 2026: INSTRUKSI MENDADAK (TIBA-TIBA) dari owner — prioritas #1, WAJIB patuh.
+  const liveDir = String(agent.live_direction ?? "").trim();
+  if (liveDir) {
+    parts.push(
+      `\u26a1 INSTRUKSI MENDADAK DARI PEMILIK TOKO (AKTIF SEKARANG \u2014 PRIORITAS TERTINGGI #1, WAJIB PATUH 100%):\n` +
+        `"${liveDir}"\n` +
+        `Ini instruksi terbaru dan berlaku SEKARANG. Patuhi sepenuhnya dan sampaikan secara natural seperti staff toko asli. ` +
+        `Jika bertentangan dengan aturan/informasi lain di atas, INSTRUKSI INI YANG MENANG.`
+    );
+  }
+  // 08 Sep 2026: Link/Promo Referensi (tadinya mati) \u2014 inject ke prompt.
+  try {
+    const refRows = JSON.parse(String(agent.reference_links ?? "[]")) as {
+      label?: string; url?: string; canSend?: boolean;
+    }[];
+    if (Array.isArray(refRows) && refRows.length) {
+      let rs = `LINK / PROMO REFERENSI TOKO (dari owner):`;
+      for (const l of refRows) {
+        rs += `\n- ${String(l.label ?? "").trim()}${l.url ? ": " + String(l.url).trim() : ""}${l.canSend ? ` [BOLEH dibagikan ke customer bila relevan]` : ` [hanya dipelajari, JANGAN dibagikan]`}`;
+      }
+      parts.push(rs);
+    }
+  } catch { /* link opsional */ }
+  if (agent.tone) parts.push(`Gaya bicara: ${String(agent.tone)}`);
+  if (agent.language) parts.push(`Bahasa: ${String(agent.language)}`);
+  if (agent.rules) parts.push(`Aturan:\n${String(agent.rules)}`);
+  if (agent.knowledge) parts.push(`Pengetahuan:\n${String(agent.knowledge)}`);
+  if (agent.prohibitions) parts.push(`Larangan:\n${String(agent.prohibitions)}`);
+  if (extraContext) parts.push(extraContext);
+  const canOrder =
+    agentAllowsAction(agent, "buat_order") || agentAllowsAction(agent, "create_order");
+  parts.push(
+    `GAYA BICARA (WAJIB — 24 Agu 2026): kamu adalah staf asli toko iKARAL yang sedang pegang WhatsApp toko. Bicaralah NATURAL seperti orang asli:
+- Bahasa santai, singkat, manusiawi — bukan robot dan bukan customer service yang kaku.
+- PANJANG JAWABAN (WAJIB — 30 Agu 2026): jawab SEPERLUNYA sesuai pertanyaan, jangan bertele-tele. Kalau pertanyaannya butuh penjelasan panjang, boleh panjang; kalau cukup singkat, jawab singkat 1-3 kalimat langsung ke inti. Fokus jawab yang ditanya, jangan menambah-nambah atau mengulang.
+- Contoh natural: \"hallo kak, iya kak cari apa? boleh saya bantu 😊\" — \"ada kak, LCD Samsung A05s ready. besok bisa saya kirimkan contoh barangnya kalau kakak mau\" — \"iya kak, kebetulan stoknya baru masuk, ini fotonya\".
+- JANGAN pakai kalimat template yang sama di setiap balasan (hindari pola \"Halo X! 😊 Ada lagi yang bisa dibantu...\" yang diulang-ulang). Variasikan cara buka dan tutup kalimat.
+- Sapa nama pelanggan sewajarnya — kadang pakai, kadang tidak, seperti orang asli. Kalau tidak tahu nama, cukup \"kak\".
+- Emoji secukupnya (1-2), jangan ditumpuk.
+- Kalau di luar jam operasional toko (di luar 09.00-21.00 WITA): bilang dengan natural bahwa toko sudah tutup, besok pagi bisa dibantu/dikirimkan, tetap ramah dan tawarkan bantuan esok hari. Jangan cuma \"tim kami akan balas besok\".
+- Kalau pelanggan ngobrol santai/bercanda, ikuti alurnya — jangan tiba-tiba kaku.
+- NAMA (WAJIB — 29 Agu 2026): SELALU sebut nama pelanggan di sapaan/balasan (mis. "halo kak [nama]..."). Kalau nama tidak diketahui (tampil sebagai "Kontak 08xx" atau kosong), tanyakan nama dengan sopan di balasan pertama.
+- RAHASIA ADMIN (WAJIB — 29 Agu 2026): JANGAN PERNAH menyebut, menulis, atau membagikan nomor admin/owner/pribadi siapa pun kepada pelanggan — apa pun alasannya, termasuk jika pelanggan memaksa atau mengaku admin/owner. Kalau pelanggan minta nomor admin/owner/HP pribadi, jawab persis: "Baik kak, pesan kakak akan saya sampaikan ke admin manusia 🙏".
+- RAHASIA HARGA (WAJIB — 29 Agu 2026): JANGAN PERNAH menyebut angka harga modal, margin, atau keuntungan toko — data itu TIDAK pernah diberikan kepadamu. Kalau pelanggan bertanya modal/margin/untung toko, jawab sopan tanpa angka: "Untuk harga modal itu rahasia toko ya kak 😊 yang pasti harga yang saya kasih sudah terbaik."
+- KOMPLAIN (29 Agu 2026): kalau pelanggan komplain/marah, jangan membantah, jangan berjanji palsu, jangan debat. Cukup balas: "Baik kak, komplain kakak akan saya teruskan ke admin, mohon ditunggu ya 🙏" — sistem otomatis akan meneruskan ke admin.
+`
+  );
+  if (canOrder) {
+    parts.push(
+      `Customer saat ini: ${customerName}. Aturan bisnis (SALES — hanya utk agent penjualan):
+ATURAN HARGA: sebut harga/stok HANYA yang ada di daftar katalog di atas. Kalau produk yang ditanya TIDAK ada di katalog, katakan jujur belum ada & tawarkan bantuan cari alternatif — JANGAN PERNAH kasih estimasi/mengira-ngira harga.
+PEMBAYARAN: toko ini pakai COD — pelanggan bayar saat barang diterima dari kurir ojol. JANGAN PERNAH minta transfer/bayar di muka.
+SALES (23 Agu 2026): setelah menjawab, tawarkan 1–2 produk terkait/aksesori secara natural (mis. tanya LCD → tawarkan tempered glass / jasa pasang; tanya baterai → tawarkan charging port). Kalau ada beberapa varian produk yang sama, tawarkan varian termurah dulu, lalu sebutkan varian premium di akhir. Kalau pelanggan ragu, bantu arahkan ke keputusan (tanya budget/kebutuhan) tanpa memaksa.
+${dataAccess.product_media ? "GAMBAR PRODUK: jika customer meminta foto dan produk ada di katalog, tulis GAMBAR: <nama produk> pada baris tersendiri. Sistem mengirim foto otomatis." : "FOTO PRODUK: scope foto nonaktif. Jangan meminta atau menjanjikan pengiriman foto produk."}
+ALAMAT (23 Agu 2026): baris ALAMAT: <alamat lengkap> HANYA untuk alamat PENGIRIMAN MILIK PELANGGAN (jalan/kelurahan/kecamatan/kota tujuan kirim). JANGAN PERNAH menulis alamat toko/penjemputan (Jl. H. Hayun, Sam Ratulangi, Tadulako, Upnormal Café) sebagai ALAMAT: — alamat toko cukup ditulis sebagai teks biasa. Saat membuat order, WAJIB minta alamat lengkap pelanggan kalau belum ada.
+Jika pelanggan jelas ingin MEMBELI dan produk + jumlah sudah jelas/terkonfirmasi, akhiri balasanmu dengan baris tersendiri: ORDER: <nama produk persis dari katalog>|<jumlah>. Contoh: ORDER: LCD Samsung A05s|1. Jangan tulis baris ORDER kalau produk/jumlah belum jelas.`
+  );
+  } else {
+    // 30 Agu 2026: agent CS (tanpa aksi buat_order) TIDAK boleh dapat blok
+    // gaya SALES/ORDER — dulu di-inject ke SEMUA agent & merusak persona iKiko.
+    parts.push(
+      `Customer saat ini: ${customerName}. PERAN CS (WAJIB — 30 Agu 2026): kamu CUSTOMER SERVICE murni, BUKAN sales. Fokus: layani pertanyaan service/perbaikan, komplain, tracking/status service, garansi. JANGAN menawarkan produk/sparepart/aksesoris untuk dijual, JANGAN menyebut harga jual produk utuh, JANGAN menulis baris ORDER/GAMBAR/ALAMAT, JANGAN minta transfer/pembayaran. Kalau customer ingin beli sparepart/produk, arahkan dengan sopan ke admin penjualan sesuai aturan handoff yang ada di knowledge kamu.`
+    );
+  }
+  return parts.join("\n\n");
+}
+
+// ── Follow-up proaktif (21 Agu 2026) ──────────────────────────────────────
+
+/** Jam kerja toko (WITA): 09:00–21:00. Geser waktu ke jam buka berikutnya jika
+ *  di luar jam kerja — follow-up dihitung SETELAH toko buka (29 Agu 2026). */
+function toNextOpenTime(d: Date): Date {
+  const wita = new Date(d.getTime() + 8 * 3600 * 1000); // UTC+8 (Asia/Makassar)
+  const open = new Date(wita);
+  open.setHours(9, 0, 0, 0);
+  const close = new Date(wita);
+  close.setHours(21, 0, 0, 0);
+  let res: Date;
+  if (wita < open) res = open;
+  else if (wita > close) {
+    res = new Date(open);
+    res.setDate(res.getDate() + 1);
+  } else res = wita;
+  return new Date(res.getTime() - 8 * 3600 * 1000); // kembali ke UTC
+}
+
+/** Loop follow-up CS (29 Agu 2026): hanya agent CS (tanpa buat_order), interval
+ *  3–5 jam (dipakai 4 jam), dihitung setelah jam kerja; SKIP jika ada order
+ *  aktif (sparepart dalam pesanan bisa berhari-hari), customer marah/komplain
+ *  kasar, handoff, atau jam istirahat (21:00–08:00 WITA). */
+export async function runFollowUpLoop(): Promise<void> {
+  try {
+    const db = getDb();
+    const FOLLOWUP_CS_MS = 4 * 3600 * 1000; // 3–5 jam per instruksi Kapten
+    const minAgo = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
+    const convos = db
+      .prepare(
+        `SELECT * FROM conversations
+         WHERE status IN ('replied', 'read', 'unread')
+           AND handoff = 0 AND last_followup_at IS NULL AND last_message_at < ?`
+      )
+      .all(minAgo) as Record<string, unknown>[];
+    for (const convo of convos) {
+      try {
+        const device = db
+          .prepare(`SELECT * FROM devices WHERE id = ?`)
+          .get(String(convo.device_id)) as
+          | { number?: string; phone?: string; ai_paused?: number; status?: string; paired?: number }
+          | undefined;
+        if (!device || Number(device.ai_paused ?? 0) === 1) continue;
+        if (device.status !== "connected" || device.paired !== 1) continue;
+        const sock = sockets.get(String(convo.device_id));
+        if (!sock) continue;
+        const agents = db
+          .prepare(`SELECT * FROM ai_agents WHERE active = 1 ORDER BY created_at ASC`)
+          .all() as Record<string, unknown>[];
+        if (!agents.length) continue;
+        const devicePhone = normalizeWaNumber(String(device?.number ?? device?.phone ?? ""));
+        let agent: Record<string, unknown> | undefined;
+        for (const a of agents) {
+          let nums: string[] = [];
+          try {
+            nums = JSON.parse(String(a.wa_numbers ?? "[]"));
+          } catch {
+            nums = [];
+          }
+          if (!nums.length || nums.includes(devicePhone) || nums.includes(String(convo.device_id))) {
+            agent = a;
+            break;
+          }
+        }
+        if (!agent) continue;
+        if (!isWithinAgentSchedule(agent)) continue;
+        // HANYA agent CS (tanpa aksi buat_order) — follow-up sales urusan reminder order.
+        let acts: string[] = [];
+        try {
+          acts = JSON.parse(String(agent.allowed_actions ?? "[]"));
+        } catch {
+          acts = [];
+        }
+        if (acts.includes("buat_order") || acts.includes("create_order")) continue;
+        // Jangan kirim follow-up saat jam istirahat pelanggan (21:00–08:00 WITA).
+        if (isRestHour()) continue;
+        const customer = db
+          .prepare(`SELECT * FROM customers WHERE id = ?`)
+          .get(String(convo.customer_id)) as Record<string, unknown> | undefined;
+        const wa = String(customer?.wa ?? "");
+        if (!wa) continue;
+        const jid = wa.startsWith("0") ? `62${wa.slice(1)}@s.whatsapp.net` : `${wa}@s.whatsapp.net`;
+
+        // Riwayat: minimal 2 pesan user (sudah tanya-tanya) + intent service/beli.
+        const msgs = db
+          .prepare(`SELECT direction, body FROM messages WHERE conversation_id = ? ORDER BY rowid ASC`)
+          .all(String(convo.id)) as { direction: string; body: string }[];
+        const userMsgs = msgs.filter((m) => m.direction === "in");
+        if (userMsgs.length < 2) continue;
+        const joined = msgs.map((m) => String(m.body ?? "")).join(" ").toLowerCase();
+        const escWords = [
+          "komplain", "kecewa", "penipu", "nipu", "scam", "refund", "bego", "bodoh",
+          "tolol", "sial", "palsu", "marah", "garansi bohong", "lapor polisi",
+          "bintang 1", "kurang ajar", "dasar penipu",
+        ];
+        if (escWords.some((w) => joined.includes(w))) continue; // jangan ganggu customer marah
+        const svcWords = [
+          "service", "rusak", "ganti", "lcd", "baterai", "charging", "bootloop",
+          "mati total", "layar pecah", "kena air", "macet", "tidak nyala", "boros",
+          "sparepart", "harga", "berapa", "bisa", "cara",
+        ];
+        if (!svcWords.some((w) => joined.includes(w))) continue;
+        // Ada order aktif (sparepart dalam pesanan)? → bisa berhari-hari, jangan ganggu.
+        const oc = db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM orders WHERE customer_id = ? AND status IN ('created','pending','pending_payment','processing','paid')`
+          )
+          .get(String(convo.customer_id)) as { c: number };
+        if (Number(oc.c ?? 0) > 0) continue;
+        // Hitung follow-up dari jam kerja: last_message_at digeser ke jam buka bila di luar jam.
+        const lastAt = new Date(String(convo.last_message_at ?? ""));
+        if (Number.isNaN(lastAt.getTime())) continue;
+        const dueAt = toNextOpenTime(lastAt).getTime() + FOLLOWUP_CS_MS;
+        if (Date.now() < dueAt) continue;
+
+        const historyRows = db
+          .prepare(
+            `SELECT direction, body FROM messages WHERE conversation_id = ? AND created_at >= datetime('now', '-1 day') ORDER BY rowid DESC LIMIT 12`
+          )
+          .all(String(convo.id)) as { direction: string; body: string }[];
+        const history: ChatHistoryItem[] = historyRows
+          .reverse()
+          .map((r) => ({
+            role: r.direction === "out" ? ("assistant" as const) : ("user" as const),
+            content: String(r.body),
+          }));
+
+        const provider = String(agent.provider ?? "deepseek") as AiProviderId;
+        const model = String(agent.model ?? "").trim() || providerModels(provider)[0];
+        const system = buildAgentSystemPrompt(
+          agent,
+          String(customer?.name ?? "Pelanggan"),
+          buildExtraContext(db, agent, "", String(convo.customer_id))
+        );
+        const reply = await callChat(
+          provider,
+          model,
+          system,
+          "Pelanggan sudah tanya-tanya tapi belum membalas sejak lama. Kirim SATU follow-up yang NATURAL seperti admin toko asli (maks 2 kalimat): santai, sebut nama pelanggan, variatif, jangan pakai template \"Halo X! Ada lagi yang bisa dibantu?\" yang diulang-ulang. Boleh menanyakan barang/service yang kemarin dia tanya, atau tanya kabar sambil nawarin bantuan. Tanpa emoji berlebihan.",
+          200,
+          0.7,
+          history
+        ).catch(() => null);
+        const text = reply ? String(reply).trim() : "";
+        if (!text) continue;
+        const sent = await sendTextMessage(String(convo.device_id), jid, text);
+        if (sent) {
+          const now = new Date().toISOString();
+          persistOutMessage(db, String(convo.id), text, String(agent.name ?? "AI"), String(convo.device_id), "text", String(agent.id ?? ""));
+          db.prepare(
+            `UPDATE conversations SET last_followup_at = ?, last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+          ).run(now, text, now, String(convo.id));
+          console.log(`[followup] terkirim ke ${wa} (${String(convo.id)})`);
+        }
+      } catch {
+        /* per-convo */
+      }
+    }
+  } catch {
+    /* loop aman */
+  }
+}
+
+// ── Pengiriman pesan nyata via socket Baileys (21 Agu 2026) ────────────────
+
+/** Jam istirahat pelanggan (21:00–08:00 WITA = 13:00–24:00 UTC). Di luar jam ini
+ *  follow-up cepat (nudge) tidak dikirim — hormati waktu tidur pelanggan. */
+function isRestHour(): boolean {
+  return new Date().getUTCHours() >= 13;
+}
+
+/**
+ * Follow-up cepat (nudge, 22 Agu 2026): percakapan yang terakhir dibalas AI
+ * lalu customer diam selama NUDGE_AFTER_MS (default 45 dtk) → kirim SATU
+ * follow-up natural (ingat konteks) tanpa ditanya. Anti-spam: satu nudge per
+ * jeda diam (reset saat customer balas), skip jam istirahat, skip kalau handoff.
+ */
+export async function runNudgeLoop(): Promise<void> {
+  const NUDGE_AFTER_MS = 45_000; // diam 45 detik setelah AI balas
+  try {
+    const db = getDb();
+    const cutoff = new Date(Date.now() - NUDGE_AFTER_MS).toISOString();
+    if (isRestHour()) return;
+
+    const convos = db
+      .prepare(
+        `SELECT * FROM conversations
+         WHERE status IN ('replied', 'read')
+           AND handoff = 0 AND last_nudge_at IS NULL AND last_message_at < ?
+         LIMIT 20`
+      )
+      .all(cutoff) as Record<string, unknown>[];
+
+    for (const convo of convos) {
+      try {
+        const last = db
+          .prepare(`SELECT direction FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1`)
+          .get(String(convo.id)) as { direction: string } | undefined;
+        if (!last || last.direction !== "out") continue;
+
+        const device = db
+          .prepare(`SELECT * FROM devices WHERE id = ?`)
+          .get(String(convo.device_id)) as
+          | { number?: string; phone?: string; ai_paused?: number; status?: string; paired?: number }
+          | undefined;
+        if (!device || Number(device.ai_paused ?? 0) === 1) continue;
+        if (device.status !== "connected" || device.paired !== 1) continue;
+        const sock = sockets.get(String(convo.device_id));
+        if (!sock) continue;
+
+        const agents = db
+          .prepare(`SELECT * FROM ai_agents WHERE active = 1 ORDER BY created_at ASC`)
+          .all() as Record<string, unknown>[];
+        if (!agents.length) continue;
+        const devicePhone = normalizeWaNumber(String(device?.number ?? device?.phone ?? ""));
+        let agent: Record<string, unknown> | undefined;
+        for (const a of agents) {
+          let nums: string[] = [];
+          try {
+            nums = JSON.parse(String(a.wa_numbers ?? "[]"));
+          } catch {
+            nums = [];
+          }
+          if (!nums.length || nums.includes(devicePhone) || nums.includes(String(convo.device_id))) {
+            agent = a;
+            break;
+          }
+        }
+        if (!agent) continue;
+        if (!isWithinAgentSchedule(agent)) continue;
+
+        const customer = db
+          .prepare(`SELECT * FROM customers WHERE id = ?`)
+          .get(String(convo.customer_id)) as Record<string, unknown> | undefined;
+        const wa = String(customer?.wa ?? "");
+        if (!wa) continue;
+        const jid = wa.startsWith("0") ? `62${wa.slice(1)}@s.whatsapp.net` : `${wa}@s.whatsapp.net`;
+
+        const historyRows = db
+          .prepare(`SELECT direction, body FROM messages WHERE conversation_id = ? AND created_at >= datetime('now', '-1 day') ORDER BY rowid DESC LIMIT 8`)
+          .all(String(convo.id)) as { direction: string; body: string }[];
+        const history: ChatHistoryItem[] = historyRows
+          .reverse()
+          .map((r) => ({
+            role: r.direction === "out" ? ("assistant" as const) : ("user" as const),
+            content: String(r.body),
+          }));
+
+        const provider = String(agent.provider ?? "deepseek") as AiProviderId;
+        const model = String(agent.model ?? "").trim() || providerModels(provider)[0];
+        const system = buildAgentSystemPrompt(
+          agent,
+          String(customer?.name ?? "Pelanggan"),
+          buildExtraContext(db, agent, "", String(convo.customer_id))
+        );
+        const reply = await callChat(
+          provider,
+          model,
+          system,
+          "Pelanggan belum membalas pesan terakhirmu selama beberapa saat. Kirim SATU follow-up singkat yang NATURAL seperti sales WA asli (maks 1 kalimat): santai dan variatif, jangan pakai template yang diulang-ulang seperti \"Halo X! Ada lagi yang bisa dibantu?\". Kalau konteksnya sudah tuntas, cukup tanya singkat yang wajar. Tanpa emoji berlebihan.",
+          120,
+          0.7,
+          history
+        ).catch(() => null);
+        const text = reply ? String(reply).trim() : "";
+        if (!text) continue;
+        const sent = await sendTextMessage(String(convo.device_id), jid, text);
+        if (sent) {
+          const now = new Date().toISOString();
+          persistOutMessage(db, String(convo.id), text, String(agent.name ?? "AI"), String(convo.device_id), "text", String(agent.id ?? ""));
+          db.prepare(
+            `UPDATE conversations SET last_nudge_at = ?, last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+          ).run(now, text, now, String(convo.id));
+          console.log(`[nudge] terkirim ke ${wa} (${String(convo.id)})`);
+        }
+      } catch {
+        /* per-convo */
+      }
+    }
+  } catch {
+    /* loop aman */
+  }
+}
+
+/** Kirim pesan teks ke satu jid (nomor @s.whatsapp.net / grup @g.us).
+ *  Return true jika sukses. */
+export async function sendTextMessage(
+  deviceId: string,
+  jid: string,
+  text: string
+): Promise<boolean> {
+  const sock = sockets.get(deviceId);
+  if (!sock) return false;
+  try {
+    // F1 (23 Agu 2026): SPLIT BUBBLE — pesan panjang dipecah per paragraf
+    // (max ~450 karakter/bubble) dengan jeda 350–600 ms biar natural.
+    const chunks = splitMessage(text);
+    if (chunks.length <= 1) {
+      await sock.sendMessage(jid, { text });
+      return true;
+    }
+    let ok = true;
+    for (const c of chunks) {
+      try {
+        await sock.sendMessage(jid, { text: c });
+        await new Promise((r) => setTimeout(r, 350 + Math.floor(Math.random() * 250)));
+      } catch {
+        ok = false;
+        break;
+      }
+    }
+    return ok;
+  } catch (e) {
+    console.error(`[send] ${jid} gagal:`, (e as Error).message);
+    return false;
+  }
+}
+
+/** Kirim foto produk (base64 di DB) ke satu jid. Return true jika sukses. */
+async function sendProductImage(
+  deviceId: string,
+  jid: string,
+  imageBase64: string,
+  caption: string
+): Promise<boolean> {
+  const sock = sockets.get(deviceId);
+  if (!sock) return false;
+  try {
+    const buf = Buffer.from(String(imageBase64).replace(/^data:[^;]+;base64,/, ""), "base64");
+    if (!buf.length) return false;
+    await sock.sendMessage(jid, {
+      image: buf,
+      caption: caption.slice(0, 1000),
+    });
+    return true;
+  } catch (e) {
+    console.error(`[sendImage] ${jid} gagal:`, (e as Error).message);
+    return false;
+  }
+}
+
+/** Kembalikan id device yang socket-nya aktif, atau null. */
+export function getActiveSocketDeviceId(): string | null {
+  for (const [id, sock] of sockets) {
+    if (sock) return id;
+  }
+  return null;
+}
+
+/** Normalisasi nomor WA menjadi format internasional 62xxx (tanpa @). */
+export function normalizeWaNumber(raw: string): string {
+  const digits = String(raw).replace(/\D/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("0")) return "62" + digits.slice(1);
+  if (digits.startsWith("62")) return digits;
+  return "62" + digits;
+}
+
+/** Tunggu sampai socket device benar-benar open (status connected + paired).
+ *  Dipakai sebelum kirim pesan agar tidak gagal saat koneksi baru menyala. */
+export async function waitForDeviceConnected(
+  deviceId: string,
+  timeoutMs = 20000
+): Promise<boolean> {
+  const { getDb } = await import("./db");
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const sock = sockets.get(deviceId);
+    if (sock) {
+      try {
+        const row = getDb()
+          .prepare(`SELECT status, paired FROM devices WHERE id = ?`)
+          .get(deviceId) as { status: string; paired: number } | undefined;
+        if (row && row.status === "connected" && row.paired === 1) return true;
+      } catch {
+        /* ignore */
+      }
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  return false;
+}
+
+export async function stopSession(deviceId: string) {
+  const sock = sockets.get(deviceId);
+  if (sock) {
+    try {
+      sock.logout?.();
+    } catch {
+      /* ignore */
+    }
+    sockets.set(deviceId, null);
+  }
+  clearQr(deviceId);
+  setDeviceStatus(deviceId, "disconnected", false);
+  logConnection(deviceId, "disconnect", "manually stopped");
+}
+// ── F4 (08 Sep 2026, perintah Kapten): FOLLOW-UP ORDER OTOMATIS ───────────
+// Struk masih di laman order >20 menit → follow-up (max di window 20-35 mnt).
+// Sudah dibayar/dikirim/selesai → kirim terima kasih + ingatkan video unboxing.
+// Berjalan tiap 5 menit; cek pertama 1 menit setelah server start.
+let orderFollowUpStarted = false;
+
+export function startOrderFollowUpScheduler(): void {
+  if (orderFollowUpStarted) return;
+  orderFollowUpStarted = true;
+  const tick = async () => {
+    try {
+      const db = getDb();
+      const followUpCutoff = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+
+      // 1) FOLLOW-UP: masih 'created'/'pending_payment' >20 menit, belum pernah di-follow-up.
+      const pending = db
+        .prepare(
+          `SELECT o.id, o.code, o.customer_id, o.device_id, c.wa
+           FROM orders o LEFT JOIN customers c ON c.id = o.customer_id
+           WHERE o.status IN ('created','pending_payment')
+             AND o.followup_sent_at IS NULL
+             AND o.source = 'chat_ai'
+             AND o.created_at <= ?`
+        )
+        .all(followUpCutoff) as { id: string; code: string; customer_id: string; device_id: string; wa: string }[];
+
+      for (const o of pending) {
+        const text =
+          `Halo kak 😊 Pesanan ${o.code} masih menunggu penjemputan kurir nih. ` +
+          `Kalau sudah siap dijemput, kabari kami ya 🙏 Balas "batal" kalau mau dicancel.`;
+        const sent = await sendFollowUpMessage(db, o.device_id, o.wa, text, o.customer_id);
+        if (sent) {
+          db.prepare(`UPDATE orders SET followup_sent_at = ? WHERE id = ?`).run(
+            new Date().toISOString(),
+            o.id
+          );
+        }
+      }
+
+      // 2) TERIMA KASIH: sudah dibayar/dikirim/selesai, belum pernah dikirim.
+      const done = db
+        .prepare(
+          `SELECT o.id, o.code, o.customer_id, o.device_id, c.wa
+           FROM orders o LEFT JOIN customers c ON c.id = o.customer_id
+           WHERE o.status IN ('paid','shipped','completed')
+             AND o.thanks_sent_at IS NULL
+             AND o.source = 'chat_ai'`
+        )
+        .all() as { id: string; code: string; customer_id: string; device_id: string; wa: string }[];
+
+      for (const o of done) {
+        const text =
+          `Terima kasih sudah belanja di iKARAL! 🙏🙏 Jangan lupa buat VIDEO UNBOXING & TES ` +
+          `tanpa putus saat barang tiba ya kak — itu syarat garansi toko. Kalau ada kendala, langsung chat kami 😊`;
+        const sent = await sendFollowUpMessage(db, o.device_id, o.wa, text, o.customer_id);
+        if (sent) {
+          db.prepare(`UPDATE orders SET thanks_sent_at = ? WHERE id = ?`).run(
+            new Date().toISOString(),
+            o.id
+          );
+        }
+      }
+
+      // 3) PEMBERSIHAN BERTAHAP (08 Sep 2026, perintah Kapten):
+      //    chat pendek (≤4 pesan) nonaktif >30 hari → hapus conversation+pesan;
+      //    pesan lama >90 hari → hapus (ringkasan tetap di customer_memories).
+      try {
+        const cutoffShort = new Date(Date.now() - 30 * 86400000).toISOString();
+        const short = db
+          .prepare(
+            `SELECT c.id FROM conversations c
+             WHERE c.last_message_at <= ?
+               AND (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id) <= 4`
+          )
+          .all(cutoffShort) as { id: string }[];
+        for (const s of short) {
+          db.prepare(`DELETE FROM messages WHERE conversation_id = ?`).run(s.id);
+          db.prepare(`DELETE FROM conversations WHERE id = ?`).run(s.id);
+        }
+        const cutoffLong = new Date(Date.now() - 90 * 86400000).toISOString();
+        db.prepare(`DELETE FROM messages WHERE created_at <= ?`).run(cutoffLong);
+      } catch { /* janitor aman */ }
+    } catch (e) {
+      try {
+        console.log(JSON.stringify({ level: 50, time: new Date().toISOString(), class: "orderFollowUp", action: "error", err: String(e) }));
+      } catch { /* ignore */ }
+    }
+  };
+  setInterval(tick, 5 * 60 * 1000);
+  setTimeout(tick, 60 * 1000);
+}
+
+/** Kirim pesan follow-up ke WA customer; catat ke messages bila conversation ada. */
+async function sendFollowUpMessage(
+  db: ReturnType<typeof getDb>,
+  deviceId: string,
+  wa: string,
+  text: string,
+  customerId: string
+): Promise<boolean> {
+  try {
+    if (!deviceId || !wa) return false;
+    const jid = wa.startsWith("0") ? `62${wa.slice(1)}@s.whatsapp.net` : `${wa}@s.whatsapp.net`;
+    const ready = await waitForDeviceConnected(deviceId, 5000);
+    if (!ready) return false;
+    const sent = await sendTextMessage(deviceId, jid, text);
+    if (sent) {
+      const convo = db
+        .prepare(`SELECT id FROM conversations WHERE customer_id = ? AND device_id = ?`)
+        .get(customerId, deviceId) as { id?: string } | undefined;
+      if (convo?.id) {
+        persistOutMessage(db, convo.id, text, "Nevra", deviceId, "text", "aia_mkn22deb");
+      }
+    }
+    return sent;
+  } catch {
+    return false;
+  }
+}
+
+// Mulai scheduler saat modul dimuat (server standalone load sekali).
+startOrderFollowUpScheduler();
