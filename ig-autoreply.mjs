@@ -15,7 +15,6 @@
  * Log: .data/ig-autoreply.log · Ledger: tabel ig_autoreply
  */
 import { DatabaseSync } from "node:sqlite";
-import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -74,6 +73,10 @@ const POLL_MS = Number(process.env.AUTO_REPLY_POLL_MS || 20000);
 const MODEL = process.env.AUTO_REPLY_MODEL || "deepseek/deepseek-flash";
 const MAX_CONTEXT = Number(process.env.AUTO_REPLY_MAX_CONTEXT || 8);
 const MAX_PER_CYCLE = Number(process.env.AUTO_REPLY_MAX_PER_CYCLE || 3);
+// 2 Okt 2026 (B5): panggil model lewat HTTP gateway lokal (loopback) — menggantikan
+// spawn CLI `openclaw infer model run` (±7 dtk overhead proses per pesan).
+const OC_GATEWAY_URL = String(process.env.OC_GATEWAY_URL || "http://127.0.0.1:18789").replace(/\/+$/, "");
+const OC_GATEWAY_TOKEN = String(process.env.OC_GATEWAY_TOKEN || "");
 
 const nowIso = () => new Date().toISOString();
 const log = (...a) => {
@@ -378,25 +381,35 @@ Sekarang tulis balasan chat untuk pesan terakhir pelanggan:`;
 /* ─────────────────────────────── Model & kirim ──────────────────────────── */
 
 function callModel(prompt) {
-  return new Promise((resolve) => {
-    execFile(
-      "openclaw",
-      ["infer", "model", "run", "--json", "--model", MODEL, "--prompt", prompt],
-      { timeout: 180000, maxBuffer: 8 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) return resolve({ ok: false, error: String(err.message || err).slice(0, 200) });
-        try {
-          const j = JSON.parse(stdout);
-          const outs = j.outputs || j.output || [];
-          const text = String(outs?.[0]?.text ?? j.text ?? "").trim();
-          if (!text) return resolve({ ok: false, error: "output model kosong" });
-          return resolve({ ok: true, text });
-        } catch {
-          return resolve({ ok: false, error: `parse JSON gagal: ${String(stderr).slice(0, 120)}` });
-        }
-      }
-    );
-  });
+  // HTTP OpenAI-compatible ke gateway OpenClaw lokal. Header x-openclaw-model
+  // memilih model backend; model=openclaw = agen default gateway.
+  return (async () => {
+    try {
+      const res = await fetch(`${OC_GATEWAY_URL}/v1/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(OC_GATEWAY_TOKEN ? { Authorization: `Bearer ${OC_GATEWAY_TOKEN}` } : {}),
+          "x-openclaw-model": MODEL,
+        },
+        body: JSON.stringify({
+          model: "openclaw",
+          messages: [{ role: "user", content: prompt }],
+          max_tokens: 700,
+          temperature: 0.5,
+        }),
+        signal: AbortSignal.timeout(120000),
+      });
+      const raw = await res.text();
+      if (!res.ok) return { ok: false, error: `HTTP ${res.status} ${raw.slice(0, 160)}` };
+      const j = JSON.parse(raw);
+      const text = String(j?.choices?.[0]?.message?.content ?? "").trim();
+      if (!text) return { ok: false, error: "output model kosong" };
+      return { ok: true, text };
+    } catch (e) {
+      return { ok: false, error: String(e?.message || e).slice(0, 200) };
+    }
+  })();
 }
 
 function sendIg(recipientId, text) {

@@ -1220,8 +1220,21 @@ async function maybeAutoReply(
           ) => Promise<Buffer>;
         } | null;
         if (!sock?.downloadMediaMessage) throw new Error("socket tidak siap");
-        const buffer = await sock.downloadMediaMessage(rawMsg, "buffer", {}, {});
-        if (!buffer || buffer.length === 0) throw new Error("media kosong");
+        // 2 Okt 2026 (B1): fallback ganda seperti jalur simpan gambar — objek pesan
+        // penuh dulu, lalu {message: content}. Voice note sebelumnya gagal diam-diam
+        // (catch bisu) → sekarang buffer kosong = error jelas + tercatat di log.
+        let buffer = await sock.downloadMediaMessage(rawMsg, "buffer", {}, {});
+        if (!buffer || buffer.length === 0) {
+          const contentMsg = (rawMsg as { message?: unknown }).message;
+          if (!contentMsg) throw new Error("konten media tidak ada pada pesan");
+          buffer = await sock.downloadMediaMessage(
+            { message: contentMsg } as unknown as Parameters<NonNullable<typeof sock.downloadMediaMessage>>[0],
+            "buffer",
+            {},
+            {}
+          );
+        }
+        if (!buffer || buffer.length === 0) throw new Error("buffer media kosong");
         const fallbackMime = isImage
           ? "image/jpeg"
           : isAudio
@@ -1252,8 +1265,12 @@ async function maybeAutoReply(
           mediaList,
           600,
           0.3
-        ).catch(() => null);
-      } catch {
+        ).catch((err) => {
+          logAutoReply("vision-fail", convoId, body, deviceId, `${mediaProvider}/${mediaModel}: ${String(err).slice(0, 140)}`);
+          return null;
+        });
+      } catch (e) {
+        logAutoReply("media-error", convoId, body, deviceId, String(e).slice(0, 160));
         reply = null;
       }
     }

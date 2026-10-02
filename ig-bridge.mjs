@@ -163,6 +163,16 @@ async function pollOnce() {
       let media = null;
       if (m.attachments?.data?.length) media = await saveMedia(mid, m.attachments.data);
       const created = m.created_time ? new Date(m.created_time).toISOString() : nowIso();
+      // 2 Okt 2026 (B2): echo balasan KITA yang sudah dicatat pengirimnya
+      // (ig-autoreply simpan msg_igauto_* setelah kirim; Meta kirim echo lagi di
+      // poll berikutnya) → sebelumnya tampil dobel di inbox. Lewati bila sudah ada
+      // pesan 'out' dengan isi sama dalam ±2 menit.
+      if (!isIn) {
+        const echoDup = db.prepare(
+          `SELECT id FROM messages WHERE conversation_id=? AND direction='out' AND body=? AND ABS(julianday(created_at)-julianday(?))*86400 < 120`
+        ).get(convId, txt, created);
+        if (echoDup) continue;
+      }
       prepared.push({
         id: mid, conversationId: convId, direction: isIn ? "in" : "out",
         body: txt || (media?.kind === "image" ? "📷 Foto" : media?.kind === "document" ? "📎 Lampiran" : ""),

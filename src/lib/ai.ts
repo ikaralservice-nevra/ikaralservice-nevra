@@ -55,10 +55,11 @@ export interface PriceHint {
   sampleNames: string[];
 }
 
-// gpt-5 = model REASONING: butuh budget completion token BESAR + reasoning_effort rendang.
-// Tanpa ini, seluruh budget habis untuk reasoning internal -> content kosong
-// (API balas HTTP 200 tapi finish_reason=length) -> kode melempar "openai error 200".
-const GPT5_MIN_COMPLETION_TOKENS = 4000;
+// gpt-5/gpt-6 = model REASONING: butuh budget completion token + reasoning_effort rendah.
+// 2 Okt 2026 (B4, perintah Captain): 4000 -> 1200 — 4000 bikin balasan WA lambat
+// (10-40 dtk). 1200 + reasoning_effort=low masih cukup utk balasan chat pendek;
+// kalau content kosong, fallback berantai di baileys-sockets tetap menangani.
+const GPT5_MIN_COMPLETION_TOKENS = 1200;
 
 // deepseek-v4-flash / deepseek-v4-pro = model REASONING juga (balas reasoning_content).
 // Budget max_tokens kecil bikin reasoning menghabiskan semua token -> content KOSONG
@@ -126,51 +127,43 @@ export async function callChat(
       ...prior.map((h) => ({ role: h.role, content: h.content })),
       { role: "user", content: userText },
     ];
-    // gpt-5 (reasoning): budjet minimal BESAR + reasoning_effort rendah agar ada sisa
-    // untuk output. Kalau content masih kosong (finish=length), naikkan budjet lalu ulang 1x.
-    let completionTokens = isGpt5
+    // 2 Okt 2026 (B4): SATU panggilan per balasan — retry 1,5x budget dihapus
+    // (bikin 2x panggilan API = 2x latency saat model reasoning balas kosong).
+    // Kegagalan/balasan kosong ditangani fallback berantai di pemanggil.
+    const completionTokens = isGpt5
       ? Math.max(maxTokens, GPT5_MIN_COMPLETION_TOKENS)
       : isDsReasoning
         ? Math.max(maxTokens, DEEPSEEK_REASONING_MIN_TOKENS)
         : maxTokens;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(`${baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${key}`,
-        },
-        body: JSON.stringify({
-          model,
-          messages,
-          ...(isGpt5
-            ? { max_completion_tokens: completionTokens, reasoning_effort: "low" }
-            : { max_tokens: completionTokens, temperature }),
-        }),
-      });
-      const raw = await res.text();
-      const json = (() => {
-        try {
-          return JSON.parse(raw) as {
-            choices?: { message?: { content?: string } ; finish_reason?: string }[];
-            error?: { message?: string };
-          } | null;
-        } catch {
-          return null;
-        }
-      })();
-      if (res.ok && json?.choices?.[0]?.message?.content) {
-        return json.choices[0].message.content;
+    const res = await fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        ...(isGpt5
+          ? { max_completion_tokens: completionTokens, reasoning_effort: "low" }
+          : { max_tokens: completionTokens, temperature }),
+      }),
+    });
+    const raw = await res.text();
+    const json = (() => {
+      try {
+        return JSON.parse(raw) as {
+          choices?: { message?: { content?: string } ; finish_reason?: string }[];
+          error?: { message?: string };
+        } | null;
+      } catch {
+        return null;
       }
-      if ((isGpt5 || isDsReasoning) && attempt === 0 && (!json?.choices?.[0]?.message?.content || json?.choices?.[0]?.finish_reason === "length")) {
-        // 04 Sep 2026: reasoning model kadang balas content kosong walau finish_reason=stop
-        // (seluruh budjet habis di reasoning_content) → naikkan budjet & ulangi.
-        completionTokens = Math.round(completionTokens * 1.5);
-        continue;
-      }
-      throw new Error(json?.error?.message || `${provider} error ${res.status}`);
+    })();
+    if (res.ok && json?.choices?.[0]?.message?.content) {
+      return json.choices[0].message.content;
     }
-    throw new Error(`${provider} gagal menghasilkan balasan (coba lagi)`);
+    throw new Error(json?.error?.message || `${provider} error ${res.status}`);
   }
 
   // gemini
