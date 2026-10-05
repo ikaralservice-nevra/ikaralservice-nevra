@@ -138,3 +138,16 @@ Pusat penjualan & layanan **iKARAL** via **WhatsApp + DM Instagram** dengan AI a
 - **Skill:** `ikaral-cs` `skills: []` (tanpa skill); 28 tool tetap deny.
 - **Verifikasi:** uji terisolasi (`/tmp/igtest`, DB+folder sendiri, mode draft) → DM berisi gambar LCD iPhone XR diproses: log `media: 1 lampiran`, draft `"Halo budi_santoso 👋 LCD iPhone XR-nya terlihat pecah parah..."`. WA tidak disentuh.
 - **Backup/rollback:** `/root/backup-marketing-igagent-media-20261005-1010` (DB+WAL+integrity, env, source, AGENTS, systemd, openclaw.json). Rollback: kembalikan `ig-autoreply.mjs`+env → `systemctl restart marketing-ig-autoreply`.
+
+## 5 Okt 2026 (lanjutan 2) — Integrasi 2 arah: Telegram ⇄ aplikasi (perintah Kapten)
+- **Perintah Kapten:** gandeng balas DM IG dengan bot Telegram yang SUDAH ADA di aplikasi; beri ikon IG bila dari IG; pastikan pesan tetap masuk aplikasi.
+- **Bot dipakai:** `@marketing_ikaral_bot` (service `marketing-bot`, `bot/bot.js`) — TIDAK bikin bot baru.
+- **Yang ditambah di `bot/bot.js`:**
+  1. `pollIgInbox()` — DM Instagram BARU → notif Telegram ikon **📸 IG DM** (nama + isi) + peta `message_id→conversation_id`.
+  2. `pollIgHandoff()` — saat AI RAGU (`ig_autoreply.status=skipped_handoff`) → notif **⚠️ AI RAGU** + usulan draft.
+  3. Balas dari Telegram: **reply** ke pesan notifikasi, atau `/balas <conversation_id> <teks>` → dikirim lewat API aplikasi `POST /api/conversations/:id/messages` (token sesi di-mint lokal dari `SECRET_GEN`, role owner). ⇒ pesan TETAP tercatat di tabel `messages` (tampil di Inbox).
+  4. Ikon kanal di event `new_incoming`/`handoff`: **📸 IG** vs **💬 WA** (+ label).
+- **Tidak ada restart app/WA.** Hanya `marketing-bot` di-restart. `marketing-ikaral` (WA) tidak disentuh.
+- **Verifikasi:** (a) auth bridge 200/404/401; (b) LIVE: notif Telegram terkirim (tg 2530 📸 IG, 2531 ⚠️ AI ragu) + peta tersimpan; (c) jalur balas → sampai ke Graph API Meta (ID uji ditolak → 502; IGSID nyata = terkirim); data uji dibersihkan.
+- **Backup/rollback:** `/root/backup-marketing-botbridge-20261005-1145` (bot.js+env+state, DB integrity, src). Rollback: kembalikan `bot/bot.js`+`.env` → `systemctl restart marketing-bot`.
+- **Catatan:** `hold` — bot mengirim notif ke `ADMIN_CHAT_ID` (Kapten). Non-admin ditolak.

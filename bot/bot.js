@@ -20,12 +20,21 @@
 const { DatabaseSync } = require("node:sqlite");
 const fs = require("node:fs");
 const path = require("node:path");
+const crypto = require("node:crypto");
 
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
 const ADMIN_CHAT_ID = String(process.env.ADMIN_CHAT_ID || "");
 const APP_DIR = process.env.APP_DIR || "/opt/marketing-ikaral";
 const DB_PATH = path.join(APP_DIR, ".data", "ikaral.db");
 const STATE_FILE = path.join(__dirname, ".bot-state.json");
+// ── [5 Okt 2026] Integrasi 2 arah dengan APLIKASI marketing ────────────────
+// Manusia bisa MEMBALAS DM (WA/IG) dari Telegram; balasan dikirim lewat API
+// aplikasi yang sama (POST /api/conversations/:id/messages) sehingga pesan
+// TETAP tercatat di tabel `messages` (tampil juga di Inbox dashboard).
+const APP_BASE = String(process.env.APP_BASE || "http://127.0.0.1:3210").replace(/\/+$/, "");
+const REPLY_USER_ID = String(process.env.REPLY_USER_ID || "usr_lckp1338");
+const REPLY_ROLE = String(process.env.REPLY_ROLE || "owner");
+const BOT_BRIDGE = String(process.env.BOT_BRIDGE || "true") !== "false";
 
 const API = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const TZ = "Asia/Makassar";
@@ -76,6 +85,145 @@ async function sendMsg(chatId, text) {
     const r = await tg("sendMessage", { chat_id: chatId, text, parse_mode: "HTML" });
     return r?.ok === true;
   } catch (e) { log("send gagal:", e.message); return false; }
+}
+
+/** Kirim pesan & kembalikan message_id Telegram (untuk pemetaan balasan). */
+async function sendMsgRet(chatId, text) {
+  try {
+    const r = await tg("sendMessage", { chat_id: chatId, text, parse_mode: "HTML" });
+    return r?.ok ? String(r.result?.message_id ?? "") : "";
+  } catch (e) { log("send gagal:", e.message); return ""; }
+}
+
+/** Kunci HMAC aplikasi (SECRET_GEN) — untuk menandatangani token sesi internal. */
+function appSecret() {
+  if (process.env.SECRET_GEN) return process.env.SECRET_GEN;
+  if (process.env.ENCRYPTION_SECRET) return process.env.ENCRYPTION_SECRET;
+  try {
+    const txt = fs.readFileSync(path.join(APP_DIR, ".env"), "utf8");
+    const m = /^SECRET_GEN=(.*)$/m.exec(txt) || /^ENCRYPTION_SECRET=(.*)$/m.exec(txt);
+    if (m) return m[1].trim().replace(/^["']|["']$/g, "");
+  } catch { /* .env tidak terbaca */ }
+  return "";
+}
+
+/** Token sesi aplikasi (HMAC, format identik src/lib/auth.ts) utk kirim balasan. */
+function mintToken(ttlMs = 5 * 60 * 1000) {
+  const secret = appSecret();
+  if (!secret) return "";
+  const payload = Buffer.from(JSON.stringify({ u: REPLY_USER_ID, r: REPLY_ROLE, exp: Date.now() + ttlMs })).toString("base64url");
+  const sig = crypto.createHmac("sha256", secret).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+/** Kirim balasan manusia ke percakapan (WA/IG) lewat API aplikasi (jalur sama
+ *  seperti Inbox dashboard) → pesan tercatat di tabel `messages`. */
+async function appSend(convoId, text) {
+  const token = mintToken();
+  if (!token) return { ok: false, error: "SECRET_GEN kosong — tidak bisa menandatangani token" };
+  try {
+    const r = await fetch(`${APP_BASE}/api/conversations/${encodeURIComponent(convoId)}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Cookie: `ik_session=${token}` },
+      body: JSON.stringify({ body: text }),
+    });
+    const j = await r.json().catch(() => null);
+    return { ok: r.ok, status: r.status, error: j?.error };
+  } catch (e) { return { ok: false, error: e.message }; }
+}
+
+/** Ikon + label kanal dari payload event (IG vs WA). */
+function channelInfo(db, payloadText) {
+  try {
+    const p = JSON.parse(String(payloadText || "{}"));
+    if (p.channel === "instagram") return { icon: "\u{1F4F8}", label: "IG" };
+    if (p.channel === "messenger") return { icon: "\u{1F4AC}", label: "Messenger" };
+    if (p.deviceId) {
+      const d = db.prepare(`SELECT connection_type FROM devices WHERE id = ?`).get(String(p.deviceId));
+      if (String(d?.connection_type || "") === "instagram") return { icon: "\u{1F4F8}", label: "IG" };
+      return { icon: "\u{1F4AC}", label: "WA" };
+    }
+  } catch { /* payload lama */ }
+  return { icon: "\u{1F4CC}", label: "" };
+}
+
+const LEAD_EMOJI = /^[\s\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}\u{2190}-\u{21FF}]+\s*/u;
+function stripLeadingEmoji(s) { return String(s || "").replace(LEAD_EMOJI, ""); }
+
+/** Simpan pemetaan message_id Telegram → conversation_id (maks 300 terakhir). */
+function mapTgToConvo(tgMsgId, convoId) {
+  if (!tgMsgId || !convoId) return;
+  const st = state();
+  const map = st.tgMap || {};
+  map[String(tgMsgId)] = String(convoId);
+  const keys = Object.keys(map);
+  if (keys.length > 300) for (const k of keys.slice(0, keys.length - 300)) delete map[k];
+  saveState({ tgMap: map });
+}
+
+/** Kirim balasan manusia ke pelanggan & lapor status ke Telegram. */
+async function deliverReply(chatId, convoId, text) {
+  const r = await appSend(convoId, text);
+  if (r.ok) await sendMsg(chatId, `\u2705 Terkirim ke percakapan <code>${convoId}</code>.`);
+  else await sendMsg(chatId, `\u274C Gagal kirim (${r.status || "?"}): ${r.error || "unknown"}`);
+  return r.ok;
+}
+
+/** [5 Okt 2026] Teruskan DM Instagram BARU ke Telegram (ikon IG) + siap dibalas. */
+async function pollIgInbox() {
+  if (!BOT_BRIDGE) return;
+  const st = state();
+  const db = getDb();
+  try {
+    if (st.lastIgRowid === undefined) {
+      const mx = db.prepare(`SELECT COALESCE(MAX(m.rowid),0) r FROM messages m JOIN devices d ON d.id=m.device_id WHERE d.connection_type='instagram'`).get();
+      saveState({ lastIgRowid: Number(mx.r) || 0 });
+      return;
+    }
+    const rows = db.prepare(`
+      SELECT m.rowid AS rid, m.conversation_id AS cid, m.body, m.kind, m.created_at, c.name AS cust
+      FROM messages m
+      JOIN conversations conv ON conv.id = m.conversation_id
+      JOIN customers c ON c.id = conv.customer_id
+      JOIN devices d ON d.id = m.device_id
+      WHERE m.direction='in' AND d.connection_type='instagram' AND m.rowid > ?
+      ORDER BY m.rowid ASC LIMIT 10`).all(Number(st.lastIgRowid) || 0);
+    let maxRid = Number(st.lastIgRowid) || 0;
+    for (const r of rows) {
+      maxRid = Math.max(maxRid, Number(r.rid));
+      const kindTxt = String(r.kind) === "image" ? "[Foto]" : String(r.kind) === "document" ? "[Lampiran]" : "";
+      const bodyTxt = String(r.body || "").trim() || kindTxt || "[Media]";
+      const text = `\u{1F4F8} <b>IG DM</b> \u00b7 dari <b>${String(r.cust)}</b>\n\u{1F4AC} ${bodyTxt.slice(0, 300)}\n\u{1F550} ${String(r.created_at)}\n\n\u21A9\uFE0F <i>Balas pesan ini untuk membalas ke IG, atau /balas ${r.cid} &lt;teks&gt;</i>`;
+      const mid = await sendMsgRet(ADMIN_CHAT_ID, text);
+      mapTgToConvo(mid, String(r.cid));
+      log("IG DM notif:", String(r.cid), "@" + String(r.cust), "→ tg", mid || "(gagal)");
+    }
+    saveState({ lastIgRowid: maxRid });
+  } catch (e) { log("pollIgInbox err:", e.message); }
+  finally { db.close(); }
+}
+
+/** [5 Okt 2026] Notifikasi saat AI RAGU (handoff) — kirim draft usulan ke Telegram. */
+async function pollIgHandoff() {
+  if (!BOT_BRIDGE) return;
+  const st = state();
+  const db = getDb();
+  try {
+    if (st.lastHandoffAt === undefined) { saveState({ lastHandoffAt: new Date().toISOString() }); return; }
+    const rows = db.prepare(`SELECT conversation_id cid, customer, incoming, draft, error, handled_at FROM ig_autoreply WHERE status='skipped_handoff' AND handled_at > ? ORDER BY handled_at ASC LIMIT 10`).all(String(st.lastHandoffAt));
+    let lastAt = String(st.lastHandoffAt);
+    for (const r of rows) {
+      if (String(r.handled_at) <= lastAt) continue;
+      lastAt = String(r.handled_at);
+      const draftLine = String(r.draft || "").trim() ? `\n\u{1F916} <i>Usulan AI:</i> ${String(r.draft).slice(0, 300)}` : "";
+      const text = `\u26A0\uFE0F <b>AI RAGU \u2014 butuh manusia</b>\n\u{1F464} ${String(r.customer)}\n\u{1F4AC} ${String(r.incoming || "").slice(0, 200)}${draftLine}\n\u{1F4DD} ${String(r.error || "").slice(0, 120)}\n\n\u21A9\uFE0F <i>Balas pesan ini untuk membalas ke pelanggan.</i>`;
+      const mid = await sendMsgRet(ADMIN_CHAT_ID, text);
+      mapTgToConvo(mid, String(r.cid));
+      log("AI ragu notif:", String(r.cid), "→ tg", mid || "(gagal)");
+    }
+    saveState({ lastHandoffAt: lastAt });
+  } catch (e) { log("pollIgHandoff err:", e.message); }
+  finally { db.close(); }
 }
 
 function fmtRupiah(n) { return "Rp" + Number(n || 0).toLocaleString("id-ID"); }
@@ -232,7 +380,7 @@ async function pollEvents() {
         );
         continue;
       }
-      const icon = {
+      let icon = {
         login: "✅", login_fail: "🚨", order_paid: "💵", handoff: "🫂",
         lead_hot: "🔥", order_big: "💰", order_created: "🛒", product_missing: "🔍",
         rude_words: "🤬", spam_attempt: "🚫", command_attempt: "🧨",
@@ -243,7 +391,14 @@ async function pollEvents() {
       // 31 Agu 2026: sebut cabang + nomor pada notifikasi event (jika payload punya deviceId).
       const di = deviceInfoOf(db, devById, String(r.payload ?? "{}"));
       const cabangLine = di ? `\n🏪 ${di.cabang} · +${di.number}` : "";
-      const text = `${icon} <b>${String(r.title)}</b>\n${String(r.detail || "")}${cabangLine}\n🕐 ${String(r.created_at)}`;
+      // 5 Okt 2026: bedakan kanal (IG vs WA) lewat ikon.
+      let chanLine = "";
+      if (String(r.type) === "new_incoming" || String(r.type) === "handoff") {
+        const ci = channelInfo(db, String(r.payload ?? "{}"));
+        icon = ci.icon;
+        if (ci.label) chanLine = `\n🔖 ${ci.label}`;
+      }
+      const text = `${icon} <b>${stripLeadingEmoji(String(r.title))}</b>\n${String(r.detail || "")}${cabangLine}${chanLine}\n🕐 ${String(r.created_at)}`;
       const ok = await sendMsg(ADMIN_CHAT_ID, text);
       db.prepare(`UPDATE monitor_events SET sent_at = ? WHERE id = ?`).run(
         ok ? new Date().toISOString() : new Date(Date.now() - 60 * 1000).toISOString(),
@@ -359,7 +514,8 @@ async function handleCommand(chatId, text) {
         "/status — status sistem & nomor/cabang\n" +
         "/laporan — laporan 24 jam per nomor & cabang\n" +
         "/stop — jeda alarm device WA down (anti berisik)\n" +
-        "/resume — aktifkan kembali alarm device down");
+        "/resume — aktifkan kembali alarm device down\n" +
+        "\n📨 <b>Balas DM pelanggan:</b> balas (reply) pesan notifikasi 📸 IG DM / ⚠️ AI RAGU untuk membalas ke pelanggan, atau /balas &lt;id&gt; &lt;teks&gt;.");
     } else if (cmd === "/stop") {
       // 25 Sep 2026 (perintah Kapten): hentikan bunyi alarm device down.
       saveState({ alarmPaused: true });
@@ -383,6 +539,10 @@ async function handleCommand(chatId, text) {
       const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
       const text = buildReport(db, since, "LAPORAN 24 JAM (PER NOMOR & CABANG)");
       await sendMsg(chatId, text);
+    } else if (cmd.startsWith("/balas ")) {
+      const m = /^\/balas\s+(\S+)\s+([\s\S]+)$/.exec(cmd);
+      if (!m) await sendMsg(chatId, "Format: /balas &lt;conversation_id&gt; &lt;teks balasan&gt;");
+      else await deliverReply(chatId, m[1], m[2].trim());
     } else {
       await sendMsg(chatId, "Perintah tidak dikenal. Ketik /start");
     }
@@ -400,7 +560,18 @@ async function pollUpdates() {
     for (const u of j.result) {
       st.offset = Math.max(st.offset ?? 0, u.update_id + 1);
       const msg = u.message || u.channel_post || u.edited_message;
-      if (msg?.text) await handleCommand(String(msg.chat?.id), String(msg.text));
+      if (!msg) continue;
+      const chatId = String(msg.chat?.id ?? "");
+      const text = String(msg.text ?? "").trim();
+      // 5 Okt 2026: balasan manusia (reply ke notifikasi) → kirim ke pelanggan via API aplikasi.
+      if (text && msg.reply_to_message && chatId === ADMIN_CHAT_ID) {
+        const map = state().tgMap || {};
+        const convoId = map[String(msg.reply_to_message.message_id)];
+        if (convoId) { await deliverReply(chatId, convoId, text); continue; }
+        await sendMsg(chatId, "⚠️ Pesan ini tidak terhubung ke percakapan mana pun (kedaluwarsa). Pakai: /balas &lt;conversation_id&gt; &lt;teks&gt;");
+        continue;
+      }
+      if (text) await handleCommand(chatId, text);
     }
     saveState({ offset: st.offset });
   } catch (e) { log("getUpdates err:", e.message); }
@@ -413,10 +584,14 @@ async function main() {
   setInterval(checkDeviceDown, 60000);
   setInterval(dailyReport, 60000);
   setInterval(weeklyReport, 60000);
+  setInterval(pollIgInbox, 20000);
+  setInterval(pollIgHandoff, 20000);
   pollEvents().catch(() => {});
   checkDeviceDown().catch(() => {});
   dailyReport().catch(() => {});
   weeklyReport().catch(() => {});
+  pollIgInbox().catch(() => {});
+  pollIgHandoff().catch(() => {});
   (async function loop() { while (true) { await pollUpdates(); } })();
 }
 
@@ -425,4 +600,4 @@ if (require.main === module) {
 }
 
 // Export untuk pengujian (di-require oleh skrip test, tidak mengubah perilaku service).
-module.exports = { buildReport, windowStats, deviceMap, renderSection, nowWita };
+module.exports = { buildReport, windowStats, deviceMap, renderSection, nowWita, mintToken, appSend, channelInfo, stripLeadingEmoji };
