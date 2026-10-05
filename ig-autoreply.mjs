@@ -483,6 +483,23 @@ async function buildMediaParts(mediaPath, mediaMime, msgKind) {
   return out;
 }
 
+/* ─────── Penjaga niat BELI produk/aksesoris (5 Okt 2026, perintah Kapten) ───────
+ * Produk/aksesoris BUKAN ranah CS -> LEMPAR ke admin penjualan (Nevra).
+ * Deterministik (tidak bergantung pada kepatuhan model).
+ */
+const SALES_PALU = process.env.IG_SALES_PALU || "wa.me/6281221200789";
+const SALES_MANADO = process.env.IG_SALES_MANADO || "wa.me/6281355979791";
+const BUY_VERB = /\b(beli|beliin|belikan|dibeli|order|pesan|booking|jual|jualnya|ready|stok|stoknya)\b/i;
+const PROD_NOUN = /\b(casing|case|softcase|hardcase|cover|tempered|glass|anti\s*gores|screen\s*guard|charger|casan|adapter|kabel|cable|lightning|type-?c|powerbank|power\s*bank|headset|earphone|tws|handsfree|aksesoris|accessor(y|ies)|sparepart|spare\s*part|part|lcd|layar|baterai|batre|battery|touchscreen|flex|konektor|dock|charging\s*port|kamera|speaker|mic)\b/i;
+const SERVICE_VERB = /\b(service|servis|perbaiki|perbaikan|benerin|repair|ganti|pasang|bongkar|copot|lepas|cek|upgrade)\b/i;
+function salesRedirectFor(body, name) {
+  const b = String(body || "");
+  if (!PROD_NOUN.test(b) || !BUY_VERB.test(b) || SERVICE_VERB.test(b)) return "";
+  const nm = String(name || "").trim();
+  const greet = nm && /^[\p{L}][\p{L}0-9._]{2,}$/u.test(nm) ? `Halo ${nm} 👋 ` : "Halo Kak 👋 ";
+  return `${greet}Untuk pembelian produk & aksesoris dibantu admin penjualan kami ya kak 🙏 Langsung chat ke ${SALES_PALU} (Palu) atau ${SALES_MANADO} (Manado/Tondano).`;
+}
+
 /* ─────────────────────────────── Model & kirim ──────────────────────────── */
 
 function callModel(prompt, mediaParts = [], mediaNotes = []) {
@@ -622,11 +639,14 @@ async function cycle() {
         WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, MAX_CONTEXT).reverse();
 
     log(`AI → conv ${cand.conversation_id} @${cand.customer_name}: "${String(cand.body || "").slice(0, 60)}"`);
-    const prices = await priceText(String(cand.body || ""));
-    const knowledge = selectKnowledge(String(cand.body || ""));
-    const media = await buildMediaParts(cand.media_path, cand.media_mime, cand.msg_kind);
+    // 5 Okt 2026: niat BELI produk/aksesoris -> lempar ke admin penjualan (bukan ranah CS).
+    const salesRedirect = salesRedirectFor(String(cand.body || ""), cand.customer_name);
+    const prices = salesRedirect ? "" : await priceText(String(cand.body || ""));
+    const knowledge = salesRedirect ? "" : selectKnowledge(String(cand.body || ""));
+    const media = salesRedirect ? { parts: [], notes: [] } : await buildMediaParts(cand.media_path, cand.media_mime, cand.msg_kind);
     if (media.parts.length) log(`   media: ${media.parts.length} lampiran dikirim ke model`);
-    const res = await callModel(buildPrompt(cand.customer_name, history, prices, knowledge), media.parts, media.notes);
+    if (salesRedirect) log(`   beli produk/aksesoris -> lempar ke admin penjualan`);
+    const res = salesRedirect ? { ok: true, text: salesRedirect } : await callModel(buildPrompt(cand.customer_name, history, prices, knowledge), media.parts, media.notes);
     done++;
 
     if (!res.ok) { putRow(cand, { status: "error", error: res.error }); log(`   ERR AI: ${res.error}`); continue; }
@@ -693,4 +713,4 @@ async function main() {
 const __isMain = !!process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (__isMain) main();
 
-export { buildPrompt, callModel, buildMediaParts, videoToFrameParts, cycle };
+export { buildPrompt, callModel, buildMediaParts, videoToFrameParts, cycle, salesRedirectFor };

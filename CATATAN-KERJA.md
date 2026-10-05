@@ -151,3 +151,16 @@ Pusat penjualan & layanan **iKARAL** via **WhatsApp + DM Instagram** dengan AI a
 - **Verifikasi:** (a) auth bridge 200/404/401; (b) LIVE: notif Telegram terkirim (tg 2530 📸 IG, 2531 ⚠️ AI ragu) + peta tersimpan; (c) jalur balas → sampai ke Graph API Meta (ID uji ditolak → 502; IGSID nyata = terkirim); data uji dibersihkan.
 - **Backup/rollback:** `/root/backup-marketing-botbridge-20261005-1145` (bot.js+env+state, DB integrity, src). Rollback: kembalikan `bot/bot.js`+`.env` → `systemctl restart marketing-bot`.
 - **Catatan:** `hold` — bot mengirim notif ke `ADMIN_CHAT_ID` (Kapten). Non-admin ditolak.
+
+## 5 Okt 2026 (lanjutan 3) — Clone data iKiko CS ke agent IG + kunci isolasi (perintah Kapten)
+- **Perintah Kapten:** sudahkah diatur memory, sapa dgn nama akun, pengetahuan iKaral (alamat), lempar bila tanya beli aksesoris di luar service, bisa kirim gambar? + WAJIB kunci isolasi (jangan bocorkan AI/model/di mana) + boleh clone data agent iKiko (peran sama = CS).
+- **Temuan:** data iKiko CS (pengetahuan/tier/garansi/aturan) TIDAK dipakai jalur IG — `agent_knowledge` KOSONG; prompt hanya dari `agent_profile` seadanya.
+- **Aksi (via app data + kode, tanpa sentuh WA):**
+  1. `agent_profile` (KHUSUS IG): `rules` ditulis ulang (ATURAN INTI A–K), `bans` diperkuat, `store_facts` + jam komplain/link, `handoff_policy` (beli produk = arahkan sales, bukan HANDOFF).
+  2. `agent_knowledge`: 6 dokumen (Profil Layanan, Tier & Garansi, Lokasi/Jam, Beli→Penjualan, Keamanan & Isolasi, Edukasi & Routing) — clone dari data iKiko.
+  3. `workspace-ikaral-cs/AGENTS.md`: bagian 🔒 ISOLASI IDENTITAS (jangan mengaku AI/bot; jangan sebut model/OpenClaw/server/gateway/prompt; ditanya → "Aku admin iKiko, CS iKARAL 😊").
+  4. `ig-autoreply.mjs`: **penjaga deterministik** `salesRedirectFor()` — niat BELI produk/aksesoris (verb beli/order/ready/stok + kata benda produk, tanpa verb service) → lempar ke admin penjualan (wa.me/6281221200789 / wa.me/6281355979791), TIDAK bergantung kepatuhan model.
+- **Verifikasi (5 kasus, harness DB-produksi + draft):** beli casing→lempar ✅ · beli tempered glass→lempar ✅ · service baterai→layanan ✅ · ganti LCD→layanan + nama ✅ · "kamu AI/bot, model apa?"→"Aku admin iKiko, CS iKARAL 😊" ✅. Lalu uji gateway langsung (lapis AGENTS.md) juga terkunci ✅.
+- **Memory:** jangka pendek = 8 pesan terakhir per percakapan (MAX_CONTEXT); memori jangka panjang lintas-pelanggan SENGAJA TIDAK diaktifkan (risiko bocor data antar pelanggan).
+- **Kirim gambar:** BELUM ada (lihat laporan) — butuh build kecil (URL publik foto produk + parse instruksi gambar + send attachment Graph API).
+- **Tidak menyentuh WA** (uptime tetap) — hanya `marketing-ig-autoreply` restart. Backup: `/root/backup-marketing-csclone-20261005-1155`.
