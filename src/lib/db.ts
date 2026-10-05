@@ -486,6 +486,9 @@ export function ensureSchema() {
   // aman: modul tidak langsung membalas sebelum owner mengaktifkan).
   addColumnIfMissing(conn, "settings", "social_auto_reply_enabled", "social_auto_reply_enabled INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(conn, "settings", "meta_verify_token", "meta_verify_token TEXT NOT NULL DEFAULT ''");
+  // 04 Okt 2026 (perintah Kapten): sumber harga gudang ICIS untuk agent WA (Nevra).
+  addColumnIfMissing(conn, "settings", "produk_api_url", "produk_api_url TEXT NOT NULL DEFAULT 'https://produk.ikaral.id'");
+  addColumnIfMissing(conn, "settings", "produk_api_token_enc", "produk_api_token_enc TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "settings", "meta_page_access_token_enc", "meta_page_access_token_enc TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "settings", "meta_page_id", "meta_page_id TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "settings", "ig_business_account_id", "ig_business_account_id TEXT NOT NULL DEFAULT ''");

@@ -108,3 +108,20 @@ Pusat penjualan & layanan **iKARAL** via **WhatsApp + DM Instagram** dengan AI a
 - `/root/backup-marketing-fix-20261001` — pra perbaikan Thex 1 Okt (DB, env, kode mesin IG).
 - `/root/backup-marketing-omni-20260928-165327` — deploy omnichannel.
 - Git history di `/opt/marketing-ikaral/.git` — jejak lengkap sejak 2 Okt 2026.
+
+## 4 Okt 2026 — Nevra: sumber harga → gudang ICIS (produk.ikaral.id)
+- **Perintah Kapten:** agent Nevra (sales WA) ambil HARGA JUAL dari sistem gudang produk.ikaral.id; katalog (ada foto) → harga jual + foto; kalau tidak ada foto → harga jual dari Master Data Barang; TIDAK termasuk harga service iPhone/Apple devices (tetap di sistem service); aksesoris boleh pakai harga jual.
+- **Implementasi:**
+  - `src/lib/produk-pricelist.ts` (BARU): `buildProdukPriceContext(body)` → cari `/api/v1/public/search` (katalog+foto) → fallback `/api/v1/public/master-data` (tanpa foto). Filter `isDeviceUnit` (blokir unit perangkat utuh & item jasa; sparepart/aksesoris lolos). Cache 10 menit; timeout 20 dtk; link TIDAK pernah ke customer.
+  - `src/lib/baileys-sockets.ts`: blok konteks saat `agent.price_source === "produk"` + direktif `GAMBAR:` kini juga kirim foto dari gudang ICIS (fetch → base64 → WA) bila produk tidak ada di katalog internal.
+  - `src/lib/db.ts`: kolom settings baru `produk_api_url` (default https://produk.ikaral.id) & `produk_api_token_enc` (AES-256-GCM, kunci ENCRYPTION_SECRET).
+- **Konfigurasi:** settings.produk_api_token_enc = token ICIS baru "WA Agent Nevra (marketing)" (scope GENERAL, quota 1000/hari, prefix ik_e01209…); `ai_agents` Nevra (aia_mkn22deb) `price_source='produk'`.
+- **Catatan batas (dilaporkan ke Kapten):** ORDER: (buat pesanan) tetap memakai katalog internal marketing — produk yang hanya ada di gudang ICIS akan gagal order dengan pesan sopan "tidak ditemukan di katalog". Perlu fase 2 bila order dari ICIS diinginkan.
+- Backup: `/root/backup-marketing-produk-20261004/` (DB + source + unit). Rollback: restore DB + `git`? tidak ada git — restore source dari tar + rebuild.
+
+## 5 Okt 2026 — DM Instagram dipindah ke AGENT MANDIRI (perintah Kapten, Agent King)
+- **Temuan audit:** balasan DM IG selama ini dikerjakan **AGENT DEFAULT GATEWAY = `main` (Agent King)** lewat `ig-autoreply.mjs` → POST `127.0.0.1:18789/v1/chat/completions` dengan `model:"openclaw"`. Karena `openclaw` = default, tiap DM jadi sesi `agent:main:openai:*` (menumpuk di dashboard Kapten). AGENT OpenClaw `ikiko` TIDAK dipakai jalur IG. Sisi WA beda mesin: tabel `ai_agents` (Nevra/iKiko) memanggil API provider LANGSUNG (bukan gateway).
+- **Keputusan (agent aplikasi vs agent OpenClaw):** dipilih **AGENT OPENCLAW MANDIRI `ikaral-cs`**. Alasan: (1) terpisah total dari sesi Kapten; (2) `ikaral-cs` = agent CS dengan **tool DIKUNCI** (28 tool deny: exec/file/gateway/message/dll) → **batas keras anti prompt-injection dari DM**; agent `ikiko` belum ter-kunci dan tool-policy-nya = *protected config path* (tidak diubah via API/safeguard). (3) engine app (poll DB, fact-guard, kuota, jam buka, dedupe, kirim Graph API) TETAP utuh — hanya "otak" yang dipindah.
+- **Perubahan:** `ig-autoreply.mjs` `model:"openclaw"` → `OC_AGENT="openclaw/ikaral-cs"` (override via env `OC_AGENT`). Persona `workspace-ikaral-cs/AGENTS.md` digeneralisasi (website + WA + DM Instagram).
+- **Verifikasi:** `marketing-ig-autoreply` restart (HANYA ini). `marketing-ikaral` (WA) **TIDAK disentuh** (ActiveEnterTimestamp tetap 4 Okt 09:00). Uji POST gateway `model=openclaw/ikaral-cs` → balasan CS valid; sesi baru dibuat di `agents/ikaral-cs/sessions/`, `main` tidak bertambah. 5 nomor WA + IG tetap `connected`.
+- **Backup/rollback:** `/root/backup-marketing-igagent-20261005-1010` (DB+WAL+integrity, env, source tar, git bundle, systemd, openclaw.json, workspace AGENTS). Rollback: kembalikan `ig-autoreply.mjs` (model `"openclaw"`) + `systemctl restart marketing-ig-autoreply`.

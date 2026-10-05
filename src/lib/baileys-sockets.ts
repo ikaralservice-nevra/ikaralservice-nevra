@@ -20,6 +20,7 @@ import { monitorEvent } from "./monitor";
 import { emitRiskEvents } from "./detect-risk";
 import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
+import { buildProdukPriceContext, lookupProdukImage, fetchProdukImageBase64 } from "./produk-pricelist";
 import { searchKnowledge } from "./web-search";
 import { saveIncomingMessageMedia } from "./message-media";
 import { getAgentDataAccess, getAgentProductScope, productIsInAgentScope, type AgentProductScope } from "./agent-api";
@@ -1141,6 +1142,15 @@ async function maybeAutoReply(
         if (svcCtx) extraContext += "\n\n" + svcCtx;
       } catch { /* harga service opsional */ }
     }
+    // 04 Okt 2026 (perintah Kapten): Nevra (price_source='produk') ambil HARGA JUAL
+    // dari gudang produk.ikaral.id — katalog (ada foto) → fallback master data.
+    // TIDAK termasuk harga service Apple/iPhone; hanya sparepart & aksesoris.
+    if (String(agent.price_source) === "produk") {
+      try {
+        const produkCtx = await buildProdukPriceContext(body);
+        if (produkCtx) extraContext += "\n\n" + produkCtx;
+      } catch { /* harga produk opsional */ }
+    }
     // 08 Sep 2026: customer kirim nomor service/nota → cek status live (API POS).
     const svcCode = extractServiceCode(body);
     if (svcCode && getAgentDataAccess(String(agent.id ?? "")).service_pricelist) {
@@ -1373,9 +1383,26 @@ async function maybeAutoReply(
     const dataAccess = getAgentDataAccess(String(agent.id ?? ""));
     if (imageDirectives.length > 0 && dataAccess.product_media) {
       for (const imgName of imageDirectives) {
-        const prod = findProduct(db, imgName, {
+        let prod = findProduct(db, imgName, {
           ...getAgentProductScope(String(agent.id ?? "")),
         });
+        // 04 Okt 2026 (perintah Kapten): bila harga bersumber gudang ICIS dan produk
+        // tidak ada di katalog internal, kirim foto dari gudang bila ada fotonya.
+        if (!prod && String(agent.price_source ?? "catalog") === "produk") {
+          const imgUrl = lookupProdukImage(imgName);
+          if (imgUrl) {
+            const b64 = await fetchProdukImageBase64(imgUrl);
+            if (b64) {
+              const okP = await sendProductImage(deviceId, fromJid, b64, imgName.slice(0, 900));
+              if (okP) {
+                persistOutMessage(db, convoId, `📷 ${imgName}`, String(agent.name ?? "AI"), deviceId, "image", String(agent.id ?? ""));
+                sentAny = true;
+                lastText = lastText || `📷 ${imgName}`;
+                continue;
+              }
+            }
+          }
+        }
         if (!prod) continue;
         if (!prod.image) {
           const noImg = `Maaf kak, untuk foto ${String(prod.name)} saat ini belum tersedia di sistem kami 🙏 Info lengkapnya bisa saya jelaskan lewat chat ya.`;

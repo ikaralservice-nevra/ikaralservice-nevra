@@ -76,6 +76,11 @@ const MAX_PER_CYCLE = Number(process.env.AUTO_REPLY_MAX_PER_CYCLE || 3);
 // 2 Okt 2026 (B5): panggil model lewat HTTP gateway lokal (loopback) — menggantikan
 // spawn CLI `openclaw infer model run` (±7 dtk overhead proses per pesan).
 const OC_GATEWAY_URL = String(process.env.OC_GATEWAY_URL || "http://127.0.0.1:18789").replace(/\/+$/, "");
+// 5 Okt 2026 (perintah Kapten): DM Instagram WAJIB ditangani AGENT OpenClaw mandiri,
+// terpisah dari `main`. Default `ikaral-cs` = agent CS murni yang TOOL-NYA DIKUNCI
+// (tanpa exec/file/gateway/message) -> batas keras terhadap prompt-injection dari DM.
+// Bisa dioverride via env OC_AGENT (mis. "openclaw/ikiko") tanpa ubah kode.
+const OC_AGENT = String(process.env.OC_AGENT || "openclaw/ikaral-cs").trim();
 const OC_GATEWAY_TOKEN = String(process.env.OC_GATEWAY_TOKEN || "");
 
 const nowIso = () => new Date().toISOString();
@@ -393,7 +398,7 @@ function callModel(prompt) {
           "x-openclaw-model": MODEL,
         },
         body: JSON.stringify({
-          model: "openclaw",
+          model: OC_AGENT,
           messages: [{ role: "user", content: prompt }],
           max_tokens: 700,
           temperature: 0.5,
@@ -561,7 +566,7 @@ async function cycle() {
 }
 
 async function main() {
-  log(`autoreply start | model=${MODEL} poll=${POLL_MS}ms device=${IG_DEVICE_ID}`);
+  log(`autoreply start | agent=${OC_AGENT} model=${MODEL} poll=${POLL_MS}ms device=${IG_DEVICE_ID}`);
   refreshConfig();
   log(`konfigurasi awal: enabled=${CFG.enabled} mode=${CFG.mode} agent=${AGENT.agent_name} pengetahuan=${KNOWLEDGE.length} harga=${PRICE_ITEMS.length} sumber=${AGENT.price_source}`);
   baseline();
