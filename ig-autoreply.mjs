@@ -30,7 +30,7 @@ const MEDIA_DIR = path.join(ROOT, ".data", "message-media");
 const IG_TOKEN = process.env.IG_ACCESS_TOKEN || process.env.IG_TOKEN || "";
 const IG_DEVICE_ID = process.env.IG_DEVICE_ID || "dev_ig_applepalu";
 const OUR_USERNAME = process.env.OUR_IG_USERNAME || "ikaral_appleservicepalu";
-const IG_API = "https://graph.instagram.com/v21.0";
+const IG_API = process.env.IG_API || "https://graph.instagram.com/v21.0";
 const STORE = process.env.IG_STORE || "Palu";
 
 const CFG = {
@@ -76,6 +76,14 @@ const POLL_MS = Number(process.env.AUTO_REPLY_POLL_MS || 20000);
 const MODEL = process.env.AUTO_REPLY_MODEL || "deepseek/deepseek-flash";
 const MAX_CONTEXT = Number(process.env.AUTO_REPLY_MAX_CONTEXT || 8);
 const MAX_PER_CYCLE = Number(process.env.AUTO_REPLY_MAX_PER_CYCLE || 3);
+// ── Follow-up otomatis + reset konteks (perintah Kapten 5 Okt 2026) ──
+// Jika balasan AI tidak dijawab 30–47 dtk -> kirim 1 follow-up singkat.
+// Jika setelah follow-up tetap sunyi FOLLOWUP_RESET_SEC -> konteks percakapan direset
+// (agent mulai dari nol saat pelanggan kembali). Riwayat asli TIDAK dihapus.
+const FOLLOWUP_ENABLED = String(process.env.AUTO_REPLY_FOLLOWUP_ENABLED ?? "true") === "true";
+const FOLLOWUP_MIN_SEC = Number(process.env.AUTO_REPLY_FOLLOWUP_MIN_SEC || 30);
+const FOLLOWUP_MAX_SEC = Number(process.env.AUTO_REPLY_FOLLOWUP_MAX_SEC || 47);
+const FOLLOWUP_RESET_SEC = Number(process.env.AUTO_REPLY_FOLLOWUP_RESET_SEC || 600);
 // 2 Okt 2026 (B5): panggil model lewat HTTP gateway lokal (loopback) — menggantikan
 // spawn CLI `openclaw infer model run` (±7 dtk overhead proses per pesan).
 const OC_GATEWAY_URL = String(process.env.OC_GATEWAY_URL || "http://127.0.0.1:18789").replace(/\/+$/, "");
@@ -99,6 +107,10 @@ db.exec("PRAGMA journal_mode=WAL;");
 db.exec("PRAGMA synchronous=NORMAL;");
 
 db.exec(`CREATE TABLE IF NOT EXISTS ig_autoreply_config (key TEXT PRIMARY KEY, value TEXT)`);
+db.exec(`CREATE TABLE IF NOT EXISTS ig_followup (
+  conversation_id TEXT PRIMARY KEY, out_message_id TEXT NOT NULL,
+  sent_at TEXT, reset_at TEXT
+)`);
 db.exec(`CREATE TABLE IF NOT EXISTS ig_autoreply (
   id TEXT PRIMARY KEY, conversation_id TEXT, in_message_id TEXT, customer TEXT,
   incoming TEXT, draft TEXT, status TEXT, error TEXT, model TEXT, mode TEXT,
@@ -559,6 +571,74 @@ function putRow(inMsg, { draft = "", status, error = "" }) {
       draft, status, error, MODEL, CFG.mode, inMsg.created_at, nowIso());
 }
 
+/* ─────────── Follow-up otomatis + reset konteks (5 Okt 2026) ─────────── */
+
+/** Simpan pesan keluar (agent/follow-up) ke tabel messages + update conversation. */
+function recordOutgoing(convId, text, prefix = "msg_igauto_") {
+  const ts = nowIso();
+  const mid = `${prefix}${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  db.prepare(`INSERT INTO messages (id,conversation_id,direction,body,sender,kind,created_at,agent_id,device_id)
+              VALUES (?,?,'out',?,?,'text',?,NULL,?)`).run(mid, convId, text, OUR_USERNAME, ts, IG_DEVICE_ID);
+  db.prepare(`UPDATE conversations SET last_message=?, last_message_at=?, unread=0, status='replied' WHERE id=?`)
+    .run(text.slice(0, 200), ts, convId);
+  return mid;
+}
+
+/** Balasan AI yang tak dijawab 30–47 dtk -> tanya lagi; tetap sunyi -> reset konteks. */
+async function followUpPass() {
+  if (!FOLLOWUP_ENABLED || CFG.mode !== "send") return;
+  if (!(String(AGENT.allow_outside_hours) === "true" || !outsideHours())) return;
+  const now = Date.now();
+  const rows = db.prepare(`
+    SELECT m.id AS out_id, m.conversation_id, m.created_at, m.body AS out_body,
+           c.name AS customer_name, c.wa AS customer_wa,
+           conv.handoff AS handoff, d.ai_paused AS ai_paused,
+           (SELECT COUNT(*) FROM messages x WHERE x.conversation_id=m.conversation_id
+              AND x.direction='in' AND x.rowid > m.rowid) AS replied,
+           f.out_message_id AS fu_out, f.sent_at AS fu_sent, f.reset_at AS fu_reset
+    FROM messages m
+    JOIN conversations conv ON conv.id=m.conversation_id
+    JOIN customers c ON c.id=conv.customer_id
+    LEFT JOIN devices d ON d.id=conv.device_id
+    LEFT JOIN ig_followup f ON f.conversation_id=m.conversation_id
+    WHERE m.direction='out' AND m.id LIKE 'msg_igauto_%' AND m.conversation_id LIKE 'igconv_%'
+      AND m.created_at >= ?
+    ORDER BY m.created_at DESC LIMIT 30`).all(new Date(now - 6 * 3600_000).toISOString());
+
+  const seen = new Set();
+  for (const r of rows) {
+    if (seen.has(r.conversation_id)) continue; // hanya pesan keluar TERAKHIR per percakapan
+    seen.add(r.conversation_id);
+    if (Number(r.handoff) === 1 || Number(r.ai_paused) === 1) continue;
+    if (Number(r.replied) > 0) continue;                        // sudah dijawab pelanggan
+    if (/wa\.me\/62/.test(String(r.out_body || ""))) continue; // redirect penjualan -> jangan di-follow-up
+    const ageSec = (now - new Date(r.created_at).getTime()) / 1000;
+    const sm = /^[\p{L}][\p{L}0-9._]{2,}$/u.test(String(r.customer_name || "").trim());
+    const greet = sm ? `Halo ${String(r.customer_name).trim()} 👋 ` : "Kak, ";
+
+    // 1) belum ada follow-up untuk pesan keluar ini -> kirim pada jendela 30–47 dtk
+    if (r.fu_out !== r.out_id) {
+      if (ageSec >= FOLLOWUP_MIN_SEC && ageSec <= FOLLOWUP_MAX_SEC) {
+        const fu = `${greet}masih di sana? Kalau ada yang mau ditanyakan soal HP-nya, aku bantu ya 😊`;
+        const sent = await sendIg(String(r.customer_wa || ""), fu);
+        if (sent.ok) {
+          recordOutgoing(r.conversation_id, fu, "msg_igfu_");
+          db.prepare(`INSERT INTO ig_followup(conversation_id,out_message_id,sent_at,reset_at) VALUES(?,?,?,NULL)
+                      ON CONFLICT(conversation_id) DO UPDATE SET out_message_id=excluded.out_message_id, sent_at=excluded.sent_at, reset_at=NULL`)
+            .run(r.conversation_id, r.out_id, nowIso());
+          log(`FU kirim ${r.conversation_id} (+${Math.round(ageSec)}s): ${fu.slice(0, 90)}`);
+        } else log(`FU ERR kirim ${r.conversation_id}: ${sent.error}`);
+      }
+      continue;
+    }
+    // 2) follow-up sudah dikirim tapi tetap sunyi -> tandai reset konteks
+    if (r.fu_sent && !r.fu_reset && (now - new Date(r.fu_sent).getTime()) / 1000 >= FOLLOWUP_RESET_SEC) {
+      db.prepare(`UPDATE ig_followup SET reset_at=? WHERE conversation_id=?`).run(nowIso(), r.conversation_id);
+      log(`FU reset konteks ${r.conversation_id} (senyap > ${FOLLOWUP_RESET_SEC}s)`);
+    }
+  }
+}
+
 function baseline() {
   const n = db.prepare(`SELECT COUNT(*) c FROM ig_autoreply`).get().c;
   if (n > 0) return false;
@@ -635,8 +715,13 @@ async function cycle() {
     }
     if (handledThisHour + done >= CFG.max_per_hour) { log("cap per jam tercapai, tunda siklus ini"); break; }
 
-    const history = db.prepare(`SELECT direction, body FROM messages
-        WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, MAX_CONTEXT).reverse();
+    // Reset konteks (follow-up tak dijawab) -> agent mulai dari nol; riwayat sebelum reset diabaikan.
+    const resetAt = db.prepare(`SELECT reset_at FROM ig_followup WHERE conversation_id=?`).get(cand.conversation_id)?.reset_at;
+    const history = resetAt
+      ? db.prepare(`SELECT direction, body FROM messages
+          WHERE conversation_id = ? AND created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, resetAt, MAX_CONTEXT).reverse()
+      : db.prepare(`SELECT direction, body FROM messages
+          WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, MAX_CONTEXT).reverse();
 
     log(`AI → conv ${cand.conversation_id} @${cand.customer_name}: "${String(cand.body || "").slice(0, 60)}"`);
     // 5 Okt 2026: niat BELI produk/aksesoris -> lempar ke admin penjualan (bukan ranah CS).
@@ -704,6 +789,7 @@ async function main() {
       if (CFG.mode === "send" && !IG_TOKEN) log("ERR: mode=send tapi IG token kosong — balasan tidak akan terkirim.");
       else {
         try { await cycle(); } catch (e) { log("ERR cycle:", String(e).slice(0, 300)); }
+        try { await followUpPass(); } catch (e) { log("ERR followup:", String(e).slice(0, 300)); }
       }
     }
     await new Promise((r) => setTimeout(r, POLL_MS));
@@ -713,4 +799,4 @@ async function main() {
 const __isMain = !!process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (__isMain) main();
 
-export { buildPrompt, callModel, buildMediaParts, videoToFrameParts, cycle, salesRedirectFor };
+export { buildPrompt, callModel, buildMediaParts, videoToFrameParts, cycle, salesRedirectFor, followUpPass };

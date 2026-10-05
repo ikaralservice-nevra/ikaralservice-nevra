@@ -164,3 +164,20 @@ Pusat penjualan & layanan **iKARAL** via **WhatsApp + DM Instagram** dengan AI a
 - **Memory:** jangka pendek = 8 pesan terakhir per percakapan (MAX_CONTEXT); memori jangka panjang lintas-pelanggan SENGAJA TIDAK diaktifkan (risiko bocor data antar pelanggan).
 - **Kirim gambar:** BELUM ada (lihat laporan) — butuh build kecil (URL publik foto produk + parse instruksi gambar + send attachment Graph API).
 - **Tidak menyentuh WA** (uptime tetap) — hanya `marketing-ig-autoreply` restart. Backup: `/root/backup-marketing-csclone-20261005-1155`.
+
+## 5 Okt 2026 (lanjutan 4) — Model fallback Xiaomi + Follow-up 30–47 dtk + Reset memory
+- **Perintah Kapten:** (1) pakai model Xiaomi versi terbaru (untuk kemampuan lihat gambar); (2) WAJIB aktifkan follow-up bila balasan AI tak dijawab 30–47 detik (tanya ulang), lalu auto hapus memory + mulai percakapan baru bila pelanggan kembali.
+- **Model (fallback agent CS IG):**
+  - Uji live provider Xiaomi: `mimo-v2.5`, `mimo-v2.6-flash`, `mimo-v2.6-pro`, `mimo-v2.6-pro-ultraspeed` SEMUA bisa lihat gambar; `mimo-v2.5-pro` TIDAK (no image endpoint).
+  - **Kendala:** OpenClaw menandai `xiaomi/mimo-v2.6-pro` sebagai `input:[text]` (BUKAN image), dan field `models.providers.*.models[].input`/`.name` = **protected config path** (tak bisa diubah via API tanpa membobol safeguard). Diuji: gateway MENSTRIP gambar utk model bertanda text-only.
+  - **Aksi:** fallback agent `ikaral-cs` -> `xiaomi/mimo-v2.5` (Xiaomi vision TERBARU yang diizinkan OpenClaw). Primary tetap `openai/gpt-6-luna`. Diverifikasi gateway: baca gambar "IKARAL-98765" ✅.
+  - v2.6-pro (vision) = butuh ubah config protected (persetujuan owner, edit langsung, bukan via API) — BELUM, menunggu keputusan.
+- **Follow-up + reset konteks (ig-autoreply.mjs):**
+  - Tabel baru `ig_followup(conversation_id PK, out_message_id, sent_at, reset_at)`.
+  - `followUpPass()`: jika pesan keluar terakhir (agent) TAK dijawab & umur 30–47 dtk -> kirim 1 follow-up singkat ("Halo <nama> 👋 masih di sana?..."). Skip bila handoff/paused, sudah dibalas, atau pesan berisi link penjualan (wa.me).
+  - Setelah follow-up tak dijawab >= `AUTO_REPLY_FOLLOWUP_RESET_SEC` (600 dtk) -> tandai `reset_at`; agent membangun riwayat HANYA dari pesan setelah reset (mulai dari nol). **Riwayat asli pelanggan TIDAK dihapus** (aman untuk inbox).
+  - `recordOutgoing()` refactor; follow-up berkode `msg_igfu_` agar tidak memicu follow-up berantai.
+  - Env baru: `AUTO_REPLY_FOLLOWUP_ENABLED=true`, `_MIN_SEC=30`, `_MAX_SEC=47`, `_RESET_SEC=600`; `AUTO_REPLY_POLL_MS` 20000->10000 (presisi jendela). `IG_API` kini bisa dioverride env (untuk uji).
+  - Uji harness (mock IG API + DB produksi disalin, jendela dipercepat 3–6 dtk): FU terkirim +4 dtk, reset +9 dtk, lalu inbound baru -> agent balas sebagai percakapan BARU ✅. Produksi: restart HANYA `marketing-ig-autoreply`; WA tidak disentuh.
+- **Catatan risiko:** follow-up 30–47 dtk = agresif; dibatasi 1x, hanya jam buka, skip handoff/komplain. Meta bisa membatasi bila berlebihan — pantau.
+- Backup: `/root/backup-marketing-xiaomi-fallback-20261005-1333`, `/root/backup-marketing-followup-20261005-1335`.
