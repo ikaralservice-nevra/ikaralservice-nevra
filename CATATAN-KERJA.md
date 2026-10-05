@@ -125,3 +125,16 @@ Pusat penjualan & layanan **iKARAL** via **WhatsApp + DM Instagram** dengan AI a
 - **Perubahan:** `ig-autoreply.mjs` `model:"openclaw"` → `OC_AGENT="openclaw/ikaral-cs"` (override via env `OC_AGENT`). Persona `workspace-ikaral-cs/AGENTS.md` digeneralisasi (website + WA + DM Instagram).
 - **Verifikasi:** `marketing-ig-autoreply` restart (HANYA ini). `marketing-ikaral` (WA) **TIDAK disentuh** (ActiveEnterTimestamp tetap 4 Okt 09:00). Uji POST gateway `model=openclaw/ikaral-cs` → balasan CS valid; sesi baru dibuat di `agents/ikaral-cs/sessions/`, `main` tidak bertambah. 5 nomor WA + IG tetap `connected`.
 - **Backup/rollback:** `/root/backup-marketing-igagent-20261005-1010` (DB+WAL+integrity, env, source tar, git bundle, systemd, openclaw.json, workspace AGENTS). Rollback: kembalikan `ig-autoreply.mjs` (model `"openclaw"`) + `systemctl restart marketing-ig-autoreply`.
+
+## 5 Okt 2026 (lanjutan) — CS DM IG: multimodal + nama pengunjung (perintah Kapten)
+- **Perintah Kapten:** (1) pakai model `openai/gpt-6-luna` agar agent bisa MELIHAT gambar/video/audio; (2) matikan skill agent; (3) agent HANYA melayani tugas CS; (4) WAJIB menyebut nama pengunjung.
+- **Model:** `AUTO_REPLY_MODEL=openai/gpt-6-luna` (env) + agent `ikaral-cs` model → `openai/gpt-6-luna` (fallback deepseek-flash). Terbukti vision: uji gambar teks → dibaca benar.
+- **Media (kode `ig-autoreply.mjs`):**
+  - Gambar → `image_url` (data URI base64) dikirim ke gateway.
+  - Video → diekstrak beberapa frame via `ffmpeg` (maks 4, scale 720) → dikirim sebagai gambar.
+  - Audio → ditranskrip via OpenAI Audio API (`gpt-4o-mini-transcribe`) → dikirim sebagai teks. Kunci OpenAI yg VALID = dari profil OpenClaw (bukan env lama); dipasang ke `.data/ig-autoreply.env` (mode 600).
+  - Helper: `buildMediaParts()`, `videoToFrameParts()`, `transcribeAudio()`; `callModel(prompt, parts, notes)` kirim content array.
+- **Nama pengunjung:** `buildPrompt()` menambah baris `NAMA PENGUNJUNG` (wajib sapa sebut nama) + baris `FOKUS` (hanya CS). `workspace-ikaral-cs/AGENTS.md` diperkuat (nama, media, batas keras, tanpa skill).
+- **Skill:** `ikaral-cs` `skills: []` (tanpa skill); 28 tool tetap deny.
+- **Verifikasi:** uji terisolasi (`/tmp/igtest`, DB+folder sendiri, mode draft) → DM berisi gambar LCD iPhone XR diproses: log `media: 1 lampiran`, draft `"Halo budi_santoso 👋 LCD iPhone XR-nya terlihat pecah parah..."`. WA tidak disentuh.
+- **Backup/rollback:** `/root/backup-marketing-igagent-media-20261005-1010` (DB+WAL+integrity, env, source, AGENTS, systemd, openclaw.json). Rollback: kembalikan `ig-autoreply.mjs`+env → `systemctl restart marketing-ig-autoreply`.

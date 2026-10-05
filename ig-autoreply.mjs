@@ -16,13 +16,16 @@
  */
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { factGuard } from "./fact-guard.mjs";
 
 const ROOT = process.env.IKARAL_APP_ROOT || path.dirname(fileURLToPath(import.meta.url));
 const DB_PATH = path.join(ROOT, ".data", "ikaral.db");
 const LOG_FILE = path.join(ROOT, ".data", "ig-autoreply.log");
+const MEDIA_DIR = path.join(ROOT, ".data", "message-media");
 
 const IG_TOKEN = process.env.IG_ACCESS_TOKEN || process.env.IG_TOKEN || "";
 const IG_DEVICE_ID = process.env.IG_DEVICE_ID || "dev_ig_applepalu";
@@ -351,6 +354,8 @@ function buildPrompt(customer, history, prices, knowledge) {
   return `Kamu adalah "${AGENT.agent_name}", ${AGENT.role}.
 Balas pesan DIRECT MESSAGE INSTAGRAM dari pelanggan.
 Panggil pelanggan dengan sebutan "${AGENT.customer_call}".
+NAMA PENGUNJUNG: "${customer || "(tidak diketahui)"}" — WAJIB sapa dengan MENYEBUT NAMANYA dengan sopan di awal balasan (contoh: "Halo ${customer || AGENT.customer_call} 👋"), baru lanjutkan jawaban.
+FOKUS: HANYA melayani pertanyaan seputar produk & servis iKARAL. Tolak halus 1 kalimat permintaan di luar itu, lalu arahkan kembali ke kebutuhan pelanggan soal toko.
 
 KEPRIBADIAN: ${AGENT.persona || "(tidak diisi)"}
 GAYA BAHASA: ${TONE_MAP[AGENT.tone] || TONE_MAP["santai-ramah"]}${String(AGENT.use_emoji) === "true" ? ", boleh 1 emoji" : ", TANPA emoji"}.
@@ -383,11 +388,108 @@ Balas HANYA isi pesannya (tanpa tanda kutip/label). Kalau harus dialihkan ke man
 Sekarang tulis balasan chat untuk pesan terakhir pelanggan:`;
 }
 
+/* ─────────────────────────────── Media pelanggan ─────────────────────────
+ * 5 Okt 2026 (perintah Kapten): agent CS WAJIB bisa MELIHAT media dari DM.
+ *  - Gambar → dikirim sebagai image_url (data URI base64) ke gateway.
+ *  - Video  → diambil beberapa frame (ffmpeg) lalu dikirim sebagai gambar.
+ *  - Audio  → ditranskripsi (OpenAI Audio API) lalu dikirim sebagai teks.
+ * Gateway /v1/chat/completions hanya menerima konten teks + image_url.
+ */
+const MAX_MEDIA_IMAGES = Number(process.env.IG_MEDIA_MAX_IMAGES || 4);
+const MAX_MEDIA_BYTES = Number(process.env.IG_MEDIA_MAX_BYTES || 12 * 1024 * 1024);
+
+function fileToDataUri(fullPath, mime) {
+  const buf = fs.readFileSync(fullPath);
+  return `data:${mime || "application/octet-stream"};base64,${buf.toString("base64")}`;
+}
+
+function videoToFrameParts(fullPath) {
+  const parts = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "igvid-"));
+  try {
+    let dur = 0;
+    try {
+      dur = parseFloat(String(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", fullPath], { encoding: "utf8" })).trim());
+    } catch {}
+    if (!Number.isFinite(dur) || dur <= 0) dur = 6;
+    const n = Math.min(MAX_MEDIA_IMAGES, Math.max(2, Math.ceil(dur / 3)));
+    for (let i = 0; i < n; i += 1) {
+      const t = (dur * (i + 0.5)) / n;
+      const out = path.join(dir, `f${i}.jpg`);
+      try {
+        execFileSync("ffmpeg", ["-hide_banner", "-v", "error", "-ss", String(t.toFixed(2)), "-i", fullPath, "-frames:v", "1", "-vf", "scale=720:-2", "-q:v", "4", out], { timeout: 30000 });
+        if (fs.existsSync(out) && fs.statSync(out).size > 0) parts.push({ type: "image_url", image_url: { url: fileToDataUri(out, "image/jpeg") } });
+      } catch {}
+    }
+  } catch (e) {
+    log("WARN frame video:", String(e).slice(0, 120));
+  } finally {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+  return parts;
+}
+
+async function transcribeAudio(fullPath, mime) {
+  const key = process.env.OPENAI_API_KEY || "";
+  if (!key) return "";
+  try {
+    const buf = fs.readFileSync(fullPath);
+    if (buf.length > MAX_MEDIA_BYTES) return "";
+    const form = new FormData();
+    form.append("file", new Blob([buf], { type: mime || "audio/mpeg" }), path.basename(fullPath));
+    form.append("model", process.env.OPENAI_TRANSCRIBE_MODEL || "whisper-1");
+    form.append("language", "id");
+    const base = String(process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
+    const r = await fetch(`${base}/audio/transcriptions`, {
+      method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form,
+      signal: AbortSignal.timeout(60000),
+    });
+    if (!r.ok) { log(`WARN transkrip audio HTTP ${r.status}`); return ""; }
+    const j = await r.json();
+    return String(j?.text || "").trim();
+  } catch (e) {
+    log("WARN transkrip audio:", String(e).slice(0, 120));
+    return "";
+  }
+}
+
+/** Bangun content-part media + catatan teks untuk pesan model. */
+async function buildMediaParts(mediaPath, mediaMime, msgKind) {
+  const out = { parts: [], notes: [] };
+  const name = String(mediaPath || "").trim();
+  if (!name) return out;
+  const full = path.join(MEDIA_DIR, path.basename(name));
+  if (!fs.existsSync(full)) return out;
+  const mime = String(mediaMime || "").toLowerCase();
+  try {
+    if (mime.startsWith("image/")) {
+      out.parts.push({ type: "image_url", image_url: { url: fileToDataUri(full, mime) } });
+      out.notes.push("[Pelanggan mengirim GAMBAR — lihat lampirannya.]");
+    } else if (mime.startsWith("video/")) {
+      const frames = videoToFrameParts(full);
+      out.parts.push(...frames);
+      out.notes.push(frames.length
+        ? `[Pelanggan mengirim VIDEO — ini ${frames.length} frame dari video tersebut.]`
+        : "[Pelanggan mengirim VIDEO — tidak dapat diproses.]");
+    } else if (mime.startsWith("audio/")) {
+      const t = await transcribeAudio(full, mime);
+      out.notes.push(t ? `[Pelanggan mengirim PESAN SUARA — transkrip: "${t}"]` : "[Pelanggan mengirim PESAN SUARA — tidak dapat ditranskripsi.]");
+    } else if (String(msgKind) === "document") {
+      out.notes.push("[Pelanggan mengirim LAMPIRAN/dokumen.]");
+    }
+  } catch (e) {
+    log("WARN media:", String(e).slice(0, 120));
+  }
+  return out;
+}
+
 /* ─────────────────────────────── Model & kirim ──────────────────────────── */
 
-function callModel(prompt) {
+function callModel(prompt, mediaParts = [], mediaNotes = []) {
   // HTTP OpenAI-compatible ke gateway OpenClaw lokal. Header x-openclaw-model
-  // memilih model backend; model=openclaw = agen default gateway.
+  // memilih model backend (gpt-6-luna = multimodal: bisa lihat gambar).
+  const text = mediaNotes.length ? `${prompt}\n\nCATATAN MEDIA DARI PELANGGAN:\n${mediaNotes.join("\n")}` : prompt;
+  const content = mediaParts.length ? [{ type: "text", text }, ...mediaParts] : text;
   return (async () => {
     try {
       const res = await fetch(`${OC_GATEWAY_URL}/v1/chat/completions`, {
@@ -399,7 +501,7 @@ function callModel(prompt) {
         },
         body: JSON.stringify({
           model: OC_AGENT,
-          messages: [{ role: "user", content: prompt }],
+          messages: [{ role: "user", content }],
           max_tokens: 700,
           temperature: 0.5,
         }),
@@ -482,6 +584,7 @@ async function cycle() {
 
   const candidates = db.prepare(`
       SELECT m.id, m.conversation_id, m.body, m.created_at, m.rowid AS rid,
+             m.media_path, m.media_mime, m.kind AS msg_kind,
              c.name AS customer_name, c.wa AS customer_wa,
              d.ai_paused AS ai_paused, conv.handoff AS handoff
       FROM messages m
@@ -521,7 +624,9 @@ async function cycle() {
     log(`AI → conv ${cand.conversation_id} @${cand.customer_name}: "${String(cand.body || "").slice(0, 60)}"`);
     const prices = await priceText(String(cand.body || ""));
     const knowledge = selectKnowledge(String(cand.body || ""));
-    const res = await callModel(buildPrompt(cand.customer_name, history, prices, knowledge));
+    const media = await buildMediaParts(cand.media_path, cand.media_mime, cand.msg_kind);
+    if (media.parts.length) log(`   media: ${media.parts.length} lampiran dikirim ke model`);
+    const res = await callModel(buildPrompt(cand.customer_name, history, prices, knowledge), media.parts, media.notes);
     done++;
 
     if (!res.ok) { putRow(cand, { status: "error", error: res.error }); log(`   ERR AI: ${res.error}`); continue; }
@@ -585,4 +690,7 @@ async function main() {
   }
 }
 
-main();
+const __isMain = !!process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (__isMain) main();
+
+export { buildPrompt, callModel, buildMediaParts, videoToFrameParts, cycle };
