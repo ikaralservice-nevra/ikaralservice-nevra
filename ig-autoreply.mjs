@@ -19,6 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { factGuard } from "./fact-guard.mjs";
 
@@ -130,6 +131,66 @@ db.exec(`CREATE TABLE IF NOT EXISTS agent_price_items (
 )`);
 db.exec(`CREATE TABLE IF NOT EXISTS agent_price_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '', fetched_at TEXT NOT NULL)`);
 
+/* ─────────────────────── 8 Okt 2026: MESIN WA-MIRROR ───────────────────────
+ * Perintah Kapten: DM IG harus se-natural balasan WhatsApp. Rahasia WA:
+ * (1) persona = base_prompt agent iKiko v8 di tabel ai_agents, (2) riwayat
+ * dikirim sebagai TURN CHAT asli (user/assistant) sehingga model TAHU apa
+ * yang sudah pernah ia katakan (tidak mengulang), (3) model deepseek-flash
+ * temperature 0.7 lewat API langsung (tanpa agent gateway). */
+
+const IG_AI_TEXT_MODEL = "deepseek-flash";
+const IG_AI_VISION_MODEL = "deepseek-v4-flash-vision-exp";
+const IG_AI_FALLBACK_MODEL = "gemini-3.1-flash-lite";
+const IG_AI_MAX_TOKENS = 2000;   // min token model reasoning deepseek (sama dgn WA)
+const IG_AI_TEMPERATURE = 0.7;   // sama dengan WA iKiko
+
+function shaKey(secret) {
+  return crypto.createHash("sha256").update(String(secret || "ikaral-dev-secret")).digest();
+}
+function decryptSecret(value) {
+  try {
+    const [ivB64, tagB64, dataB64] = String(value || "").split(".");
+    const decipher = crypto.createDecipheriv("aes-256-gcm", shaKey(process.env.ENCRYPTION_SECRET), Buffer.from(ivB64, "base64"));
+    decipher.setAuthTag(Buffer.from(tagB64, "base64"));
+    return Buffer.concat([decipher.update(Buffer.from(dataB64, "base64")), decipher.final()]).toString("utf8");
+  } catch {
+    return "";
+  }
+}
+function providerKey(provider) {
+  try {
+    const r = db.prepare(`SELECT api_key_enc, active FROM ai_providers WHERE provider = ?`).get(provider);
+    if (!r || Number(r.active) !== 1) return "";
+    return decryptSecret(String(r.api_key_enc || ""));
+  } catch {
+    return "";
+  }
+}
+
+let WA_AGENT = null;
+function loadWaAgent() {
+  try {
+    WA_AGENT = db.prepare(`SELECT * FROM ai_agents WHERE id = ?`).get("aia_ikiko_cs") || null;
+  } catch {
+    WA_AGENT = null;
+  }
+}
+
+const GAYA_BICARA_IG = `GAYA BICARA (WAJIB): kamu adalah staf asli toko iKARAL yang sedang pegang DM Instagram toko (@${OUR_USERNAME}). Bicaralah NATURAL seperti orang asli:
+- Bahasa santai, singkat, manusiawi — bukan robot dan bukan customer service yang kaku.
+- PANJANG JAWABAN (WAJIB): jawab SEPERLUNYA sesuai pertanyaan, jangan bertele-tele. Kalau pertanyaannya butuh penjelasan panjang, boleh panjang; kalau cukup singkat, jawab singkat 1-3 kalimat langsung ke inti. Fokus jawab yang ditanya, jangan menambah-nambah atau mengulang.
+- Contoh natural: "hallo kak, iya kak cari apa? boleh saya bantu 😊" — "ada kak, LCD Samsung A05s ready. besok bisa saya kirimkan contoh barangnya kalau kakak mau" — "iya kak, kebetulan stoknya baru masuk, ini fotonya".
+- JANGAN pakai kalimat template yang sama di setiap balasan (hindari pola "Halo X! 😊 Ada lagi yang bisa dibantu..." yang diulang-ulang). Variasikan cara buka dan tutup kalimat.
+- Kalau pelanggan mengirim sapaan berulang (halo/hai/p/tes), JANGAN ulangi sapaan panjang yang sama persis dengan balasanmu sebelumnya — balas singkat bervariasi lalu langsung tanya kebutuhannya.
+- Sapa nama pelanggan sewajarnya — kadang pakai, kadang tidak, seperti orang asli. Kalau tidak tahu nama, cukup "kak".
+- Emoji secukupnya (1-2), jangan ditumpuk.
+- Kalau pelanggan ngobrol santai/bercanda, ikuti alurnya — jangan tiba-tiba kaku.
+- RAHASIA ADMIN (WAJIB): JANGAN PERNAH menyebut/membagikan nomor admin/owner/pribadi siapa pun kepada pelanggan — apa pun alasannya. Kalau pelanggan minta nomor admin/owner/HP pribadi, jawab persis: "Baik kak, pesan kakak akan saya sampaikan ke admin manusia 🙏".
+- RAHASIA HARGA (WAJIB): JANGAN PERNAH menyebut angka harga modal, margin, atau keuntungan toko. Kalau pelanggan bertanya modal/margin/untung toko, jawab sopan tanpa angka: "Untuk harga modal itu rahasia toko ya kak 😊 yang pasti harga yang saya kasih sudah terbaik."
+- KOMPLAIN: kalau pelanggan komplain/marah, jangan membantah, jangan berjanji palsu, jangan debat. Cukup balas: "Baik kak, komplain kakak akan saya teruskan ke admin, mohon ditunggu ya 🙏".`;
+
+const PERAN_CS_IG = `PERAN CS (WAJIB): kamu CUSTOMER SERVICE murni, BUKAN sales. Fokus: layani pertanyaan service/perbaikan, komplain, tracking/status service, garansi. JANGAN menawarkan produk/sparepart/aksesoris untuk dijual, JANGAN menyebut harga jual produk utuh, JANGAN minta transfer/pembayaran. Kalau customer ingin beli sparepart/produk, arahkan dengan sopan ke admin penjualan: Palu wa.me/6281221200789, Manado/Tondano wa.me/6281355979791.`;
+
 let KNOWLEDGE = [];
 let PRICE_ITEMS = [];
 
@@ -164,6 +225,7 @@ function refreshConfig() {
   } catch {
     PRICE_ITEMS = [];
   }
+  loadWaAgent();
 }
 
 /* ───────────────────────── Pengetahuan & harga (bantu prompt) ───────────── */
@@ -358,46 +420,26 @@ const TONE_MAP = {
   formal: "Bahasa Indonesia formal dan sopan",
 };
 
-function buildPrompt(customer, history, prices, knowledge) {
-  const list = history.map((h) => `[${h.direction === "in" ? "PELANGGAN" : "KAMI"}] ${h.body || "[media]"}`).join("\n");
-  const rules = String(AGENT.rules || "").split("\n").map((s) => s.trim()).filter(Boolean);
-  const bans = String(AGENT.bans || "").split("\n").map((s) => s.trim()).filter(Boolean);
-  const facts = String(AGENT.store_facts || CFG.store_facts || "").trim();
-  return `Kamu adalah "${AGENT.agent_name}", ${AGENT.role}.
-Balas pesan DIRECT MESSAGE INSTAGRAM dari pelanggan.
-Panggil pelanggan dengan sebutan "${AGENT.customer_call}".
-NAMA PENGUNJUNG: "${customer || "(tidak diketahui)"}" — WAJIB sapa dengan MENYEBUT NAMANYA dengan sopan di awal balasan (contoh: "Halo ${customer || AGENT.customer_call} 👋"), baru lanjutkan jawaban.
-FOKUS: HANYA melayani pertanyaan seputar produk & servis iKARAL. Tolak halus 1 kalimat permintaan di luar itu, lalu arahkan kembali ke kebutuhan pelanggan soal toko.
-
-KEPRIBADIAN: ${AGENT.persona || "(tidak diisi)"}
-GAYA BAHASA: ${TONE_MAP[AGENT.tone] || TONE_MAP["santai-ramah"]}${String(AGENT.use_emoji) === "true" ? ", boleh 1 emoji" : ", TANPA emoji"}.
-PANJANG: maksimal ${AGENT.max_sentences} kalimat.
-
-ATURAN WAJIB:
-${rules.map((r) => `- ${r}`).join("\n") || "- (tidak diisi)"}
-
-LARANGAN:
-${bans.map((r) => `- ${r}`).join("\n") || "- (tidak diisi)"}
-
-KEBIJAKAN ALIH KE MANUSIA:
-${AGENT.handoff_policy || "-"}
-
-FAKTA TOKO (satu-satunya kebenaran soal alamat/outlet/jam — JANGAN mengarang):
-${facts || "(belum tersedia — jangan menjawab soal lokasi/jam; arahkan akan dicek tim)"}
-
-DAFTAR HARGA (sebut angka HANYA jika persis ada di sini):
-${prices.trim() || "(belum tersedia — jangan sebut angka apa pun; minta detail lalu bilang teknisi cek)"}
-
-PENGETAHUAN TAMBAHAN (dokumen yang diunggah owner; pakai kalau relevan):
-${knowledge.trim() || "(tidak ada)"}
-
-RIWAYAT PERCAKAPAN TERAKHIR:
-${list || "(belum ada)"}
-
-Kalau tidak bisa dipastikan, gunakan kalimat aman: "${AGENT.fallback}"
-Balas HANYA isi pesannya (tanpa tanda kutip/label). Kalau harus dialihkan ke manusia, balas PERSIS: HANDOFF
-
-Sekarang tulis balasan chat untuk pesan terakhir pelanggan:`;
+/** System prompt gaya WA: base_prompt iKiko v8 (ai_agents) + konteks IG + fakta/harga/pengetahuan. */
+function buildSystemPrompt(customer, prices, knowledge) {
+  const w = WA_AGENT || {};
+  const parts = [];
+  if (String(w.base_prompt || "").trim()) parts.push(String(w.base_prompt).trim());
+  if (String(w.tone || "").trim()) parts.push(`Gaya bicara: ${String(w.tone).trim()}`);
+  if (String(w.language || "").trim()) parts.push(`Bahasa: ${String(w.language).trim()}`);
+  if (String(w.rules || "").trim()) parts.push(`Aturan:\n${String(w.rules).trim()}`);
+  if (String(w.knowledge || "").trim()) parts.push(`Pengetahuan:\n${String(w.knowledge).trim()}`);
+  if (String(w.prohibitions || "").trim()) parts.push(`Larangan:\n${String(w.prohibitions).trim()}`);
+  parts.push(`KONTEKS KANAL: kamu sedang memegang DIRECT MESSAGE INSTAGRAM toko (@${OUR_USERNAME}). Semua balasanmu dikirim sebagai chat Instagram.`);
+  parts.push(`Customer saat ini: ${customer || "(tidak diketahui)"}.`);
+  const facts = String(AGENT.store_facts || "").trim();
+  parts.push(`FAKTA TOKO (satu-satunya kebenaran soal alamat/outlet/jam — JANGAN mengarang):\n${facts || "(belum tersedia — jangan menjawab soal lokasi/jam; arahkan akan dicek tim)"}`);
+  parts.push(`DAFTAR HARGA (sebut angka HANYA jika persis ada di sini):\n${String(prices || "").trim() || "(belum tersedia — jangan sebut angka apa pun; minta detail lalu bilang teknisi cek)"}`);
+  parts.push(`PENGETAHUAN TAMBAHAN (dokumen yang diunggah owner; pakai kalau relevan):\n${String(knowledge || "").trim() || "(tidak ada)"}`);
+  parts.push(GAYA_BICARA_IG);
+  parts.push(PERAN_CS_IG);
+  parts.push(`KEBIJAKAN ALIH KE MANUSIA:\n${String(AGENT.handoff_policy || "-")}\nKalau harus dialihkan ke manusia, balas PERSIS: HANDOFF\nKalau tidak bisa dipastikan, gunakan kalimat aman: "${String(AGENT.fallback || "akan kami cek dulu ya Kak")}"\nBalas HANYA isi pesannya (tanpa tanda kutip/label).`);
+  return parts.join("\n\n");
 }
 
 /* ─────────────────────────────── Media pelanggan ─────────────────────────
@@ -514,38 +556,125 @@ function salesRedirectFor(body, name) {
 
 /* ─────────────────────────────── Model & kirim ──────────────────────────── */
 
-function callModel(prompt, mediaParts = [], mediaNotes = []) {
-  // HTTP OpenAI-compatible ke gateway OpenClaw lokal. Header x-openclaw-model
-  // memilih model backend (gpt-6-luna = multimodal: bisa lihat gambar).
+async function callDeepseekChat(system, userText, prior) {
+  const key = providerKey("deepseek");
+  if (!key) throw new Error("key deepseek kosong");
+  const messages = [
+    { role: "system", content: system },
+    ...prior.map((h) => ({ role: h.role, content: h.content })),
+    { role: "user", content: userText },
+  ];
+  const res = await fetch("https://api.deepseek.com/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+    body: JSON.stringify({ model: IG_AI_TEXT_MODEL, messages, max_tokens: IG_AI_MAX_TOKENS, temperature: IG_AI_TEMPERATURE }),
+    signal: AbortSignal.timeout(120000),
+  });
+  const raw = await res.text();
+  if (!res.ok) throw new Error(`deepseek HTTP ${res.status} ${raw.slice(0, 120)}`);
+  const j = JSON.parse(raw);
+  const out = String(j?.choices?.[0]?.message?.content ?? "").trim();
+  if (!out) throw new Error("output deepseek kosong");
+  return out;
+}
+
+async function callDeepseekVision(system, userText, mediaParts) {
+  const key = providerKey("deepseek");
+  if (!key) throw new Error("key deepseek kosong");
+  const content = [
+    ...mediaParts.map((p) => ({ type: "image_url", image_url: { url: p?.image_url?.url ?? p } })),
+    { type: "text", text: `${system}\n\n${userText}` },
+  ];
+  const res = await fetch("https://api.deepseek.com/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+    body: JSON.stringify({ model: IG_AI_VISION_MODEL, messages: [{ role: "user", content }], max_tokens: Math.max(IG_AI_MAX_TOKENS, 2000), temperature: IG_AI_TEMPERATURE }),
+    signal: AbortSignal.timeout(120000),
+  });
+  const raw = await res.text();
+  if (!res.ok) throw new Error(`deepseek-vision HTTP ${res.status} ${raw.slice(0, 120)}`);
+  const j = JSON.parse(raw);
+  const out = String(j?.choices?.[0]?.message?.content ?? "").trim();
+  if (!out) throw new Error("output vision kosong");
+  return out;
+}
+
+async function callGeminiFallback(system, userText, prior) {
+  const key = providerKey("gemini");
+  if (!key) throw new Error("key gemini kosong");
+  const contents = [
+    { role: "user", parts: [{ text: system }] },
+    ...prior.map((h) => ({ role: h.role, parts: [{ text: h.content }] })),
+    { role: "user", parts: [{ text: userText }] },
+  ];
+  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${IG_AI_FALLBACK_MODEL}:generateContent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+    body: JSON.stringify({ contents, systemInstruction: { parts: [{ text: system }] }, generationConfig: { maxOutputTokens: 400, temperature: IG_AI_TEMPERATURE } }),
+    signal: AbortSignal.timeout(120000),
+  });
+  const raw = await res.text();
+  if (!res.ok) throw new Error(`gemini HTTP ${res.status} ${raw.slice(0, 120)}`);
+  const j = JSON.parse(raw);
+  const out = String(j?.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "").trim();
+  if (!out) throw new Error("output gemini kosong");
+  return out;
+}
+
+/** Fallback terakhir: jalur gateway via agent ikaral-cs (pakai model agent
+ *  sendiri — TANPA override model/temperature, agar tidak kena 400 "model not
+ *  allowed"/"temperature not supported"). */
+async function callModelViaGateway(prompt, mediaParts = [], mediaNotes = []) {
   const text = mediaNotes.length ? `${prompt}\n\nCATATAN MEDIA DARI PELANGGAN:\n${mediaNotes.join("\n")}` : prompt;
   const content = mediaParts.length ? [{ type: "text", text }, ...mediaParts] : text;
-  return (async () => {
-    try {
-      const res = await fetch(`${OC_GATEWAY_URL}/v1/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(OC_GATEWAY_TOKEN ? { Authorization: `Bearer ${OC_GATEWAY_TOKEN}` } : {}),
-          "x-openclaw-model": MODEL,
-        },
-        body: JSON.stringify({
-          model: OC_AGENT,
-          messages: [{ role: "user", content }],
-          max_tokens: 700,
-          temperature: 0.5,
-        }),
-        signal: AbortSignal.timeout(120000),
-      });
-      const raw = await res.text();
-      if (!res.ok) return { ok: false, error: `HTTP ${res.status} ${raw.slice(0, 160)}` };
-      const j = JSON.parse(raw);
-      const text = String(j?.choices?.[0]?.message?.content ?? "").trim();
-      if (!text) return { ok: false, error: "output model kosong" };
-      return { ok: true, text };
-    } catch (e) {
-      return { ok: false, error: String(e?.message || e).slice(0, 200) };
+  try {
+    const res = await fetch(`${OC_GATEWAY_URL}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(OC_GATEWAY_TOKEN ? { Authorization: `Bearer ${OC_GATEWAY_TOKEN}` } : {}),
+      },
+      body: JSON.stringify({
+        model: OC_AGENT,
+        messages: [{ role: "user", content }],
+        max_tokens: 700,
+      }),
+      signal: AbortSignal.timeout(120000),
+    });
+    const raw = await res.text();
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status} ${raw.slice(0, 160)}` };
+    const j = JSON.parse(raw);
+    const out = String(j?.choices?.[0]?.message?.content ?? "").trim();
+    if (!out) return { ok: false, error: "output model kosong" };
+    return { ok: true, text: out };
+  } catch (e) {
+    return { ok: false, error: String(e?.message || e).slice(0, 200) };
+  }
+}
+
+/** Mesin utama gaya WA: deepseek-flash (teks) / vision-exp (gambar), riwayat
+ *  sebagai turn chat asli, fallback gemini, penyelamat terakhir = gateway. */
+async function callModel(system, mediaParts = [], mediaNotes = [], history = [], userText = "") {
+  const text = mediaNotes.length ? `${userText}\n\nCATATAN MEDIA DARI PELANGGAN:\n${mediaNotes.join("\n")}` : userText;
+  const prior = (history || [])
+    .filter((h) => h && (h.role === "user" || h.role === "assistant") && typeof h.content === "string" && h.content.trim())
+    .slice(-16);
+
+  if (mediaParts.length) {
+    try { return { ok: true, text: await callDeepseekVision(system, text, mediaParts) }; }
+    catch (e) { log(`   WARN vision deepseek: ${String(e?.message || e).slice(0, 120)} → lanjut teks`); }
+  }
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try { return { ok: true, text: await callDeepseekChat(system, text, prior) }; }
+    catch (e) {
+      log(`   WARN deepseek (percobaan ${attempt}): ${String(e?.message || e).slice(0, 120)}`);
+      await new Promise((r) => setTimeout(r, 800));
     }
-  })();
+  }
+  try { return { ok: true, text: await callGeminiFallback(system, text, prior) }; }
+  catch (e) { log(`   WARN gemini: ${String(e?.message || e).slice(0, 120)}`); }
+  log("   INFO: semua jalur utama gagal → penyelamat gateway (agent ikaral-cs)");
+  return callModelViaGateway(system, mediaParts, mediaNotes);
 }
 
 function sendIg(recipientId, text) {
@@ -616,8 +745,12 @@ async function followUpPass() {
     const sm = /^[\p{L}][\p{L}0-9._]{2,}$/u.test(String(r.customer_name || "").trim());
     const greet = sm ? `Halo ${String(r.customer_name).trim()} 👋 ` : "Kak, ";
 
-    // 1) belum ada follow-up untuk pesan keluar ini -> kirim pada jendela 30–47 dtk
-    if (r.fu_out !== r.out_id) {
+    // 1) FU maksimal SEKALI per kunjungan percakapan. Kirim hanya bila belum
+    //    pernah ada follow-up (fu_out kosong) ATAU konteks sudah di-reset
+    //    (pelanggan balik lagi setelah lama sunyi). Mencegah spam FU beruntun
+    //    pada obrolan pendek (mis. saling "makasih/sip") yang dulu terulang terus.
+    const fuActive = !!r.fu_out && !r.fu_reset; // sudah pernah FU & belum reset
+    if (!fuActive) {
       if (ageSec >= FOLLOWUP_MIN_SEC && ageSec <= FOLLOWUP_MAX_SEC) {
         const fu = `${greet}masih di sana? Kalau ada yang mau ditanyakan soal HP-nya, aku bantu ya 😊`;
         const sent = await sendIg(String(r.customer_wa || ""), fu);
@@ -719,9 +852,10 @@ async function cycle() {
     const resetAt = db.prepare(`SELECT reset_at FROM ig_followup WHERE conversation_id=?`).get(cand.conversation_id)?.reset_at;
     const history = resetAt
       ? db.prepare(`SELECT direction, body FROM messages
-          WHERE conversation_id = ? AND created_at >= ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, resetAt, MAX_CONTEXT).reverse()
+          WHERE conversation_id = ? AND created_at >= ? AND rowid < ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, resetAt, cand.rid, MAX_CONTEXT).reverse()
       : db.prepare(`SELECT direction, body FROM messages
-          WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, MAX_CONTEXT).reverse();
+          WHERE conversation_id = ? AND rowid < ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, cand.rid, MAX_CONTEXT).reverse();
+    const histRoles = history.map((h) => ({ role: h.direction === "out" ? "assistant" : "user", content: String(h.body || "[media]") }));
 
     log(`AI → conv ${cand.conversation_id} @${cand.customer_name}: "${String(cand.body || "").slice(0, 60)}"`);
     // 5 Okt 2026: niat BELI produk/aksesoris -> lempar ke admin penjualan (bukan ranah CS).
@@ -731,7 +865,7 @@ async function cycle() {
     const media = salesRedirect ? { parts: [], notes: [] } : await buildMediaParts(cand.media_path, cand.media_mime, cand.msg_kind);
     if (media.parts.length) log(`   media: ${media.parts.length} lampiran dikirim ke model`);
     if (salesRedirect) log(`   beli produk/aksesoris -> lempar ke admin penjualan`);
-    const res = salesRedirect ? { ok: true, text: salesRedirect } : await callModel(buildPrompt(cand.customer_name, history, prices, knowledge), media.parts, media.notes);
+    const res = salesRedirect ? { ok: true, text: salesRedirect } : await callModel(buildSystemPrompt(cand.customer_name, prices, knowledge), media.parts, media.notes, histRoles, String(cand.body || ""));
     done++;
 
     if (!res.ok) { putRow(cand, { status: "error", error: res.error }); log(`   ERR AI: ${res.error}`); continue; }
@@ -776,7 +910,7 @@ async function cycle() {
 }
 
 async function main() {
-  log(`autoreply start | agent=${OC_AGENT} model=${MODEL} poll=${POLL_MS}ms device=${IG_DEVICE_ID}`);
+  log(`autoreply start | engine=wa-mirror model=${IG_AI_TEXT_MODEL} t=${IG_AI_TEMPERATURE} poll=${POLL_MS}ms device=${IG_DEVICE_ID} fallback=gemini→gateway`);
   refreshConfig();
   log(`konfigurasi awal: enabled=${CFG.enabled} mode=${CFG.mode} agent=${AGENT.agent_name} pengetahuan=${KNOWLEDGE.length} harga=${PRICE_ITEMS.length} sumber=${AGENT.price_source}`);
   baseline();
@@ -799,4 +933,4 @@ async function main() {
 const __isMain = !!process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (__isMain) main();
 
-export { buildPrompt, callModel, buildMediaParts, videoToFrameParts, cycle, salesRedirectFor, followUpPass };
+export { buildSystemPrompt, callModel, buildMediaParts, videoToFrameParts, cycle, salesRedirectFor, followUpPass };

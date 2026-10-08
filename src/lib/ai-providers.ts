@@ -34,7 +34,7 @@ export const PROVIDERS: ProviderMeta[] = [
     id: "openai",
     label: "OpenAI",
     supportsVision: true,
-    models: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-nano", "gpt-5-mini", "gpt-5-nano", "gpt-5.6-luna", "gpt-6-luna"],
+    models: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-nano", "gpt-5-mini", "gpt-5-nano", "gpt-6-luna"],
   },
   {
     id: "gemini",
