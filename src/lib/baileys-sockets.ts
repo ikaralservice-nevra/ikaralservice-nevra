@@ -876,6 +876,14 @@ async function sendOrderNota(
       price: Number(i.price ?? 0),
     }));
     const storeName = String(settings?.store_name ?? "iKARAL");
+    // 09 Okt 2026: header struk — cabang (Palu/Tondano) + tel nomor WA line ini.
+    const devRow = db
+      .prepare(`SELECT number, store FROM devices WHERE id = ?`)
+      .get(deviceId) as { number?: string; store?: string } | undefined;
+    const isSulut = /manado|tondano/i.test(String(devRow?.store ?? ""));
+    const storeInfo = isSulut
+      ? "ikaral tondano\njl. sam ratulangi lingkar i, wawalintouan, tondano timur"
+      : "ikaral palu\njl. haji hayun, besusu bar., palu timur";
     const pdf = await buildNotaPdf({
       code: String(order.code ?? ""),
       createdAt: String(order.created_at ?? ""),
@@ -894,6 +902,10 @@ async function sendOrderNota(
           }
         : undefined,
       storeName,
+      storeInfo,
+      phone: String(devRow?.number ?? ""),
+      sales: agentName,
+      kasir: "",
     });
     const sock = sockets.get(deviceId) as unknown as {
       sendMessage?: (
