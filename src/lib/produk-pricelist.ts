@@ -20,6 +20,7 @@ export interface ProdukItem {
   price: number;
   stock: number;
   imageUrl: string | null;
+  description: string;
   formattedPrice: string;
 }
 
@@ -49,6 +50,23 @@ const PART_WORDS =
   /(lcd|layar|screen|baterai|batre|battery|batt|kamera|camera|casing|case|tempered|glass|kaca|charger|kabel|cable|konektor|connector|port|speaker|mic|flexi|flexible|housing|frame|midframe|backdoor|sim\s?tray|antena|vibrator|receiver|buzzer|earpiece|powerbank|headphone|earphone|airpods|keyboard|touchpad|fan|heatsink|stylus|stand|holder|anti\s?gores|softcase|hardcase|cover|bumper|tempered glass|charging dock)/i;
 
 const SERVICE_WORDS = /(^|[\s\-(])(service|servis|jasa|upgrade|ganti\s*lcd|ganti\s*baterai|perbaikan)([\s\-)\/]|$)/i;
+
+/* ── Filter (perintah Kapten 9 Okt 2026): Nevra DILARANG menjual sparepart
+   Apple/iPhone (LCD, baterai, kamera, flex, dll — itu ranah service).
+   Yang boleh: sparepart Android + aksesoris semua brand. ── */
+const APPLE_MARK = /(iphone|ip\s?\d{1,2}\b|ipad|ipod|iwatch|apple\s?watch|macbook|imac|\bapple\b)/i;
+const ACCESSORY_SAFE =
+  /(tempered|anti\s?gores|protector|guard|softcase|hardcase|casing|case|cover|bumper|holder|stand|stylus|strap|band|charger|kabel|cable|adapter|otg|powerbank|headphone|earphone|airpods|headset|tws|dock)/i;
+const APPLE_REPAIR_PART =
+  /(lcd|layar|screen|display|baterai|batre|battery|batt\b|kamera|camera|flex|konektor|connector|port\b|speaker|buzzer|mic\b|loudspeaker|receiver|housing|frame|midframe|backdoor|back\s?glass|sim\s?tray|antena|antenna|vibrator|getar|earpiece|digitizer|touchscreen|touch\s?screen|tombol|home\s?button|\bic\b|kaca\s?(kamera|belakang))/i;
+
+/** Sparepart Apple/iPhone → diblokir dari katalog Nevra (ranah service). */
+export function isAppleRepairPart(name: string): boolean {
+  const n = String(name || "");
+  if (!APPLE_MARK.test(n)) return false;
+  if (ACCESSORY_SAFE.test(n)) return false;
+  return APPLE_REPAIR_PART.test(n);
+}
 
 /** Unit perangkat utuh: nama hanya menyebut model perangkat tanpa kata sparepart. */
 export function isDeviceUnit(name: string): boolean {
@@ -85,11 +103,14 @@ function normalizeProduk(json: any, withImage: boolean): ProdukItem[] {
     const price = Number(it.sellPrice ?? 0);
     if (!name || !(price > 0)) continue;
     if (isDeviceUnit(name) || SERVICE_WORDS.test(name)) continue;
+    // 09 Okt 2026 (perintah Kapten): sparepart Apple/iPhone DIBLOKIR dari Nevra.
+    if (isAppleRepairPart(name)) continue;
     out.push({
       name,
       price,
       stock: Number(it.stock ?? 0) || 0,
       imageUrl: withImage ? String(it.imageUrl ?? it.thumbnailUrl ?? "") || null : null,
+      description: String(it.description ?? "").trim(),
       formattedPrice: String(it.formattedPrice ?? "") || fmt(price),
     });
   }
@@ -164,7 +185,7 @@ export async function buildProdukPriceContext(body: string): Promise<string> {
     if (!list.length) return "";
     const lines = list.slice(0, 20).map(
       (it) =>
-        `- ${it.name} — ${it.formattedPrice}${fromCatalog && it.imageUrl ? " (ada foto)" : ""}${it.stock > 0 ? ` (stok ${it.stock})` : ""}`
+        `- ${it.name} — ${it.formattedPrice}${fromCatalog && it.imageUrl ? " (ada foto)" : ""}${it.stock > 0 ? ` (stok ${it.stock})` : ""}${it.description ? ` | ${it.description.slice(0, 120).replace(/\s+/g, " ")}` : ""}`
     );
     return (
       `KATALOG PRODUK iKARAL (harga jual resmi dari sistem gudang — sebut harga HANYA yang ada di daftar ini, JANGAN mengarang):\n` +

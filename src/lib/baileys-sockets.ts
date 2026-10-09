@@ -21,6 +21,18 @@ import { emitRiskEvents } from "./detect-risk";
 import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
 import { buildProdukPriceContext, lookupProdukImage, fetchProdukImageBase64 } from "./produk-pricelist";
+import { checkServiceArea, nearestStore, distanceLabel } from "./nevra-cod/geo";
+import { estimateOngkir } from "./nevra-cod/ongkir";
+import { buildOjolMessage } from "./nevra-cod/ojol";
+import {
+  decideLocation,
+  isStrukRequest,
+  identityTemplateText,
+  codOutsideAreaText,
+  codLocationWithOrderText,
+  codLocationNoOrderText,
+  strukCaption,
+} from "./nevra-cod/flow";
 import { searchKnowledge } from "./web-search";
 import { saveIncomingMessageMedia } from "./message-media";
 import { getAgentDataAccess, getAgentProductScope, productIsInAgentScope, type AgentProductScope } from "./agent-api";
@@ -414,6 +426,7 @@ function describeMessage(content: unknown): {
   body: string;
   kind: string;
   media?: { data: string; mediaType: string };
+  geo?: { lat: number; lng: number };
 } | null {
   if (!content || typeof content !== "object") return null;
   const c = content as Record<string, unknown>;
@@ -456,7 +469,18 @@ function describeMessage(content: unknown): {
       media: { data: "", mediaType: String(dm.mimetype || "application/pdf") },
     };
   }
-  if (c.locationMessage) return { body: "[Lokasi]", kind: "location" };
+  if (c.locationMessage) {
+    // 09 Okt 2026 (NEVRA COD): ekstrak koordinat share-location → trigger struk.
+    const lm = c.locationMessage as Record<string, unknown>;
+    const lat = Number(lm.degreesLatitude);
+    const lng = Number(lm.degreesLongitude);
+    const labelParts = [String(lm.name ?? "").trim(), String(lm.address ?? "").trim()].filter(Boolean);
+    return {
+      body: "[Lokasi]" + (labelParts.length ? ` ${labelParts.join(" — ")}` : ""),
+      kind: "location",
+      geo: Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : undefined,
+    };
+  }
   if (c.contactMessage) return { body: "[Kontak]", kind: "contact" };
   if (c.stickerMessage) return { body: "[Stiker]", kind: "sticker" };
   return null;
@@ -826,6 +850,192 @@ async function firePendingReply(convoId: string) {
   }
 }
 
+/** NEVRA COD (9 Okt 2026) — kirim file nota (PDF siap print) ke customer. */
+async function sendOrderNota(
+  db: ReturnType<typeof getDb>,
+  deviceId: string,
+  fromJid: string,
+  convoId: string,
+  agentName: string,
+  agentId: string,
+  order: Record<string, unknown>,
+  settings?: Record<string, unknown>
+): Promise<boolean> {
+  try {
+    const cust = db
+      .prepare(`SELECT * FROM customers WHERE id = ?`)
+      .get(String(order.customer_id ?? "")) as Record<string, unknown> | undefined;
+    const { buildNotaPdf } = await import("./nota");
+    const items = (JSON.parse(String(order.items ?? "[]")) as {
+      productName?: string;
+      qty?: number;
+      price?: number;
+    }[]).map((i) => ({
+      productName: String(i.productName ?? ""),
+      qty: Number(i.qty ?? 0),
+      price: Number(i.price ?? 0),
+    }));
+    const storeName = String(settings?.store_name ?? "iKARAL");
+    const pdf = await buildNotaPdf({
+      code: String(order.code ?? ""),
+      createdAt: String(order.created_at ?? ""),
+      items,
+      subtotal: Number(order.subtotal ?? 0),
+      shipping: Number(order.shipping ?? 0),
+      discount: Number(order.discount ?? 0),
+      total: Number(order.total ?? 0),
+      paymentMethod: String(order.payment_method ?? "cod"),
+      status: String(order.status ?? ""),
+      customer: cust
+        ? {
+            name: String(cust.name ?? ""),
+            wa: String(cust.wa ?? ""),
+            address: String(cust.address ?? ""),
+          }
+        : undefined,
+      storeName,
+    });
+    const sock = sockets.get(deviceId) as unknown as {
+      sendMessage?: (
+        jid: string,
+        content: { document?: Buffer; fileName?: string; mimetype?: string; caption?: string }
+      ) => Promise<unknown>;
+    } | null;
+    if (!sock?.sendMessage || !pdf || !pdf.length) return false;
+    const code = String(order.code ?? "");
+    await sock.sendMessage(fromJid, {
+      document: pdf,
+      fileName: `Nota-${code.replace(/[^a-zA-Z0-9-]/g, "")}.pdf`,
+      mimetype: "application/pdf",
+      caption: strukCaption(code),
+    });
+    persistOutMessage(db, convoId, `📄 Nota ${code}`, agentName, deviceId, "document", agentId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** NEVRA COD — intercept pesan lokasi & permintaan struk (khusus agent sales). */
+async function handleCodMessage(
+  db: ReturnType<typeof getDb>,
+  deviceId: string,
+  fromJid: string,
+  customerId: string,
+  convoId: string,
+  agent: Record<string, unknown>,
+  opts: {
+    kind: string;
+    body: string;
+    geo?: { lat: number; lng: number };
+    settings?: Record<string, unknown>;
+  }
+): Promise<boolean> {
+  const isLocation = opts.kind === "location";
+  const isStruk = !isLocation && isStrukRequest(opts.body);
+  if (!isLocation && !isStruk) return false;
+
+  const agentName = String(agent.name ?? "AI");
+  const agentId = String(agent.id ?? "");
+  const settings = opts.settings;
+  const ready = await waitForDeviceConnected(deviceId, 5000);
+  if (!ready) return true;
+
+  const cust = db
+    .prepare(`SELECT id, name, wa, address FROM customers WHERE id = ?`)
+    .get(customerId) as { id: string; name?: string; wa?: string; address?: string } | undefined;
+  const latest = db
+    .prepare(
+      `SELECT * FROM orders WHERE customer_id = ? AND payment_method = 'cod' AND status NOT IN ('cancelled','void','refunded') AND created_at >= datetime('now','-2 day') ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(customerId) as Record<string, unknown> | undefined;
+
+  const send = async (text: string): Promise<boolean> => {
+    const ok = await sendTextMessage(deviceId, fromJid, text);
+    if (ok) persistOutMessage(db, convoId, text, agentName, deviceId, "text", agentId);
+    return ok;
+  };
+  const finish = async (lastText: string) => {
+    db.prepare(
+      `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+    ).run(lastText.slice(0, 400), new Date().toISOString(), convoId);
+  };
+
+  // ── Minta struk/nota → kirim ulang nota, atau minta lengkapi data ──
+  if (isStruk) {
+    if (latest) {
+      const sentN = await sendOrderNota(db, deviceId, fromJid, convoId, agentName, agentId, latest, settings);
+      await send(
+        sentN
+          ? `Ini nota ${String(latest.code ?? "")} kakak ✅ — tinggal diprint ya 🙏`
+          : `Maaf kak, nota sedang gagal dibuat. Admin kami siap bantu ya 🙏`
+      );
+      await finish("struk-request");
+      return true;
+    }
+    await send(identityTemplateText(cust?.name));
+    await finish("template-identitas");
+    return true;
+  }
+
+  // ── Pesan lokasi (share-location) ──
+  const geo = opts.geo;
+  if (!geo) {
+    await send(`Hmm, lokasinya belum kebaca kak 🙏 Coba kirim ulang pakai fitur *Share Location* di WhatsApp ya.`);
+    await finish("lokasi-tak-terbaca");
+    return true;
+  }
+  // Simpan koordinat customer (CRM).
+  db.prepare(`UPDATE customers SET lat = ?, lng = ? WHERE id = ?`).run(geo.lat, geo.lng, customerId);
+
+  const area = checkServiceArea(geo);
+  const near = nearestStore(geo);
+  const distText = distanceLabel(near.distanceM);
+  const decision = decideLocation(area.ok, !!latest);
+
+  if (decision === "outside") {
+    await send(codOutsideAreaText());
+    await finish("cod-outside");
+    return true;
+  }
+
+  const ongkir = estimateOngkir(near.distanceM);
+  if (decision === "with_order" && latest) {
+    db.prepare(
+      `UPDATE orders SET location_lat = ?, location_lng = ?, distance_m = ?, ongkir_est = ?, cod_state = CASE WHEN cod_state = 'draft' THEN 'struk_terkirim' ELSE cod_state END WHERE id = ?`
+    ).run(geo.lat, geo.lng, Math.round(near.distanceM), ongkir.amount, String(latest.id ?? ""));
+    await send(codLocationWithOrderText(near.store.name, distText));
+    await sendOrderNota(db, deviceId, fromJid, convoId, agentName, agentId, latest, settings);
+    const ojolMsg = buildOjolMessage({
+      storeName: near.store.name,
+      storeAddress: near.store.address,
+      storePoint: near.store.point,
+      mapsUrl: near.store.mapsUrl,
+      orderCode: String(latest.code ?? ""),
+    });
+    await send(ojolMsg);
+    db.prepare(
+      `UPDATE orders SET cod_state = CASE WHEN cod_state = 'struk_terkirim' THEN 'menunggu_pickup' ELSE cod_state END WHERE id = ?`
+    ).run(String(latest.id ?? ""));
+    try {
+      monitorEvent(
+        "cod_location",
+        `📍 Share-loc COD: ${String(cust?.name ?? "Customer")}`,
+        `Toko ${near.store.name} · ±${distText} · ${String(latest.code ?? "")}`,
+        { customerId, convoId, deviceId, orderId: String(latest.id ?? "") }
+      );
+    } catch {
+      /* notif opsional */
+    }
+    await finish(ojolMsg);
+    return true;
+  }
+
+  await send(codLocationNoOrderText(near.store.name, distText, cust?.name));
+  await finish("lokasi-tanpa-order");
+  return true;
+}
+
 async function maybeAutoReply(
   deviceId: string,
   fromJid: string,
@@ -833,7 +1043,7 @@ async function maybeAutoReply(
   convoId: string,
   body: string,
   customerName: string,
-  info?: { body: string; kind: string; media?: { data: string; mediaType: string } },
+  info?: { body: string; kind: string; media?: { data: string; mediaType: string }; geo?: { lat: number; lng: number } },
   rawMsg?: unknown
 ) {
   try {
@@ -1030,6 +1240,23 @@ async function maybeAutoReply(
           }
         }
         return;
+      }
+    }
+
+    // ── NEVRA COD (perintah Kapten 9 Okt 2026) ──────────────────────────────
+    // Share-location = trigger struk + link OJOL; "minta struk/nota" = kirim ulang
+    // nota / template data pesanan. Hanya untuk agent SALES (punya aksi buat_order).
+    if (agentAllowsAction(agent, "create_order")) {
+      try {
+        const handled = await handleCodMessage(db, deviceId, fromJid, customerId, convoId, agent, {
+          kind: String(info?.kind ?? ""),
+          body,
+          geo: info?.geo,
+          settings,
+        });
+        if (handled) return;
+      } catch (e) {
+        logAutoReply("cod-error", convoId, body, deviceId, String(e).slice(0, 160));
       }
     }
 

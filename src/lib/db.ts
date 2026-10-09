@@ -406,6 +406,21 @@ export function ensureSchema() {
   // 08 Sep 2026: instruksi mendadak (TIBA-TIBA) dari owner — di-inject prioritas #1.
   addColumnIfMissing(conn, "ai_agents", "live_direction", "live_direction TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "ai_agents", "handoff_routing", "handoff_routing TEXT NOT NULL DEFAULT '[]'");
+
+  // 09 Okt 2026 — NEVRA COD (perintah Kapten): koordinat & status alur COD.
+  addColumnIfMissing(conn, "orders", "location_lat", "location_lat REAL");
+  addColumnIfMissing(conn, "orders", "location_lng", "location_lng REAL");
+  addColumnIfMissing(conn, "orders", "cod_state", "cod_state TEXT NOT NULL DEFAULT 'draft'");
+  addColumnIfMissing(conn, "orders", "cod_courier", "cod_courier TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "orders", "cod_bukti_path", "cod_bukti_path TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "orders", "ongkir_est", "ongkir_est INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing(conn, "orders", "distance_m", "distance_m INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing(conn, "customers", "lat", "lat REAL");
+  addColumnIfMissing(conn, "customers", "lng", "lng REAL");
+  addColumnIfMissing(conn, "settings", "store_lat", "store_lat REAL");
+  addColumnIfMissing(conn, "settings", "store_lng", "store_lng REAL");
+  addColumnIfMissing(conn, "settings", "store_locations", "store_locations TEXT NOT NULL DEFAULT '[]'");
+  addColumnIfMissing(conn, "settings", "service_area", "service_area TEXT NOT NULL DEFAULT '[]'");
   conn.exec(`
     CREATE TABLE IF NOT EXISTS price_queries (
       id TEXT PRIMARY KEY,
