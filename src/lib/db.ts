@@ -421,6 +421,34 @@ export function ensureSchema() {
   addColumnIfMissing(conn, "settings", "store_lng", "store_lng REAL");
   addColumnIfMissing(conn, "settings", "store_locations", "store_locations TEXT NOT NULL DEFAULT '[]'");
   addColumnIfMissing(conn, "settings", "service_area", "service_area TEXT NOT NULL DEFAULT '[]'");
+
+  // 09 Okt 2026 — MEMORY NEVRA (perintah Kapten): order tertunda (menunggu lokasi)
+  // & riwayat nego/deal harga per customer.
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS pending_orders (
+      id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL,
+      device_id TEXT NOT NULL DEFAULT '',
+      product_name TEXT NOT NULL,
+      qty INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL
+    );
+  `);
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS customer_deal_logs (
+      id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL,
+      product_name TEXT NOT NULL DEFAULT '',
+      initial_price REAL,
+      deal_price REAL,
+      qty INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'nego',
+      order_id TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
+  addColumnIfMissing(conn, "settings", "memory_retention_days", "memory_retention_days INTEGER NOT NULL DEFAULT 90");
+  addColumnIfMissing(conn, "settings", "recap_last_date", "recap_last_date TEXT NOT NULL DEFAULT ''");
   conn.exec(`
     CREATE TABLE IF NOT EXISTS price_queries (
       id TEXT PRIMARY KEY,

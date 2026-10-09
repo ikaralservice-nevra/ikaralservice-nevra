@@ -25,7 +25,7 @@ import type { Order, OrderStatus } from "@/lib/types";
 const statusMeta: Record<OrderStatus, { label: string; variant: "success" | "warning" | "danger" | "info" }> = {
   created: { label: "Baru", variant: "warning" },
   pending_payment: { label: "Menunggu Bayar", variant: "info" },
-  paid: { label: "Dibayar", variant: "success" },
+  paid: { label: "Lunas (Transaksi)", variant: "success" },
   shipped: { label: "Dikirim", variant: "info" },
   completed: { label: "Selesai", variant: "success" },
   cancelled: { label: "Batal", variant: "danger" },
@@ -142,7 +142,7 @@ export default function OrdersPage() {
           <option value="all">Semua Status</option>
           <option value="created">Baru</option>
           <option value="pending_payment">Menunggu Bayar</option>
-          <option value="paid">Dibayar</option>
+          <option value="paid">Lunas (Transaksi)</option>
           <option value="shipped">Dikirim</option>
           <option value="completed">Selesai</option>
           <option value="cancelled">Batal</option>

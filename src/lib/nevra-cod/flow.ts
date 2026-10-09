@@ -10,15 +10,61 @@ export function decideLocation(areaOk: boolean, hasOrder: boolean): CodLocationD
   return hasOrder ? "with_order" : "no_order";
 }
 
-/** Customer minta struk/nota (bukan ranah service — itu iKiko). */
+/** Customer minta struk/nota (bukan ranah service — itu iKiko).
+ *  9 Okt 2026: JANGAN salah sambar — balasan yang menyalin/mengisi template data
+ *  (berisi "Form Data Pesanan" / field nama-hp-alamat-barang) BUKAN permintaan struk. */
 export function isStrukRequest(body: string): boolean {
   const t = String(body || "").toLowerCase();
   if (!/\b(struk|nota|receipt)\b/.test(t)) return false;
   // "nota service/nota servis" = ranah CS — jangan intersep.
   if (/(nota|struk|receipt)\s*(service|servis)/.test(t)) return false;
   if (/(service|servis|perbaikan|garansi|klaim)\b/.test(t) && !/\b(order|pesanan|beli)\b/.test(t)) return false;
+  // Echo/salinan template data pesanan → ini PENGISIAN DATA, bukan minta struk.
+  if (/form data pesanan|lengkapi data|balas dengan format/.test(t)) return false;
+  if (isFilledDataForm(t)) return false;
   return /(minta|kirim|kasi|kasih|buat|bikin|bikinin|mana|dong|lihat|tampilkan|share|ulang|lagi|print|cetak)/.test(
     t
+  );
+}
+
+/** Pesan berisi DATA pesanan terisi (nama/hp/alamat/barang) — template berlabel ATAU format bernomor. */
+export function isFilledDataForm(body: string): boolean {
+  const t = String(body || "");
+  const fields = [
+    /(?:^|\n)\s*[0-9)\-–•]*\s*(nama|name)\s*[:=]\s*\S+/im,
+    /(no\.?\s*hp|telepon|wa|whatsapp|nomor)\s*[:=]\s*\S+/i,
+    /alamat\s*[:=]\s*\S+/i,
+    /(barang|produk|item|pesanan)\s*[:=]\s*\S+/i,
+  ];
+  if (fields.filter((re) => re.test(t)).length >= 3) return true;
+  // Format nomor urut: "1. yanri / 2. 0821xxxx / 3. jl. ... / 4. barang"
+  const lines = t
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const num = lines
+    .map((l) => /^\s*\d+\s*[).\-–•]\s*(.+)$/.exec(l)?.[1] ?? "")
+    .filter(Boolean);
+  if (num.length >= 3) {
+    const joined = num.join(" ");
+    const hasPhone = /\d{9,}/.test(joined);
+    const hasAddr = /(jl\.?|jalan|alamat|desa|kel|kec|kota|rt|rw|lokasi)/i.test(joined);
+    const hasProd = num.length >= 4;
+    if (hasPhone && (hasAddr || hasProd)) return true;
+  }
+  return false;
+}
+
+/** Minta share lokasi dengan bahasa natural (anti order fiktif). */
+export function askLocationText(customerName?: string): string {
+  const nm =
+    customerName && !/^(0[0-9]+|kontak|pelanggan|unknown)/i.test(customerName)
+      ? ` ${customerName}`
+      : "";
+  return (
+    `Siap${nm}! 😊 Saya segera siapkan pesanannya.\n` +
+    `Boleh dibantu kirim/share lokasinya dulu ya kak, biar alamat penjemputan ojol-nya tidak salah 🙏\n` +
+    `(Di WhatsApp: ikon klip 📎 → Lokasi → kirim lokasi kakak saat ini)`
   );
 }
 
