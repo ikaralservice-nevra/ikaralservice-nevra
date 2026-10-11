@@ -32,6 +32,7 @@ import {
   codOutsideAreaText,
   codLocationWithOrderText,
   strukCaption,
+  kuponCaption,
 } from "./nevra-cod/flow";
 import { searchKnowledge } from "./web-search";
 import { saveIncomingMessageMedia } from "./message-media";
@@ -928,6 +929,77 @@ async function sendOrderNota(
   }
 }
 
+/** NEVRA KUPON (perintah Kapten 11 Okt 2026): kirim GAMBAR kupon order ke pelanggan
+ *  saat order dibuat. Kupon = representasi order (bukan voucher); hilang dari laman
+ *  orderan saat transaksi selesai (pindah ke halaman Penjualan/omset). */
+async function sendOrderKupon(
+  db: ReturnType<typeof getDb>,
+  deviceId: string,
+  fromJid: string,
+  convoId: string,
+  agentName: string,
+  agentId: string,
+  order: Record<string, unknown>,
+  settings?: Record<string, unknown>
+): Promise<boolean> {
+  try {
+    const cust = db
+      .prepare(`SELECT * FROM customers WHERE id = ?`)
+      .get(String(order.customer_id ?? "")) as Record<string, unknown> | undefined;
+    const { buildKuponPng, kuponStatusLabel } = await import("./kupon");
+    const items = (JSON.parse(String(order.items ?? "[]")) as {
+      productName?: string;
+      qty?: number;
+      price?: number;
+    }[]).map((i) => ({
+      productName: String(i.productName ?? ""),
+      qty: Number(i.qty ?? 0),
+      price: Number(i.price ?? 0),
+    }));
+    const devRow = db
+      .prepare(`SELECT number, store FROM devices WHERE id = ?`)
+      .get(deviceId) as { number?: string; store?: string } | undefined;
+    const isSulut = /manado|tondano/i.test(String(devRow?.store ?? ""));
+    const png = await buildKuponPng({
+      code: String(order.code ?? ""),
+      createdAt: String(order.created_at ?? new Date().toISOString()),
+      customerName: cust ? String(cust.name ?? "") : "",
+      items,
+      total: Number(order.total ?? 0),
+      paymentMethod: String(order.payment_method ?? "cod"),
+      statusLabel: kuponStatusLabel(String(order.status ?? ""), String(order.cod_state ?? "")),
+      storeName: isSulut ? "iKARAL Tondano" : "iKARAL Palu",
+      storeLine: isSulut
+        ? "Jl. Sam Ratulangi Lingkar I, Wawalintouan, Tondano Timur"
+        : "Jl. H. Hayun, Besusu Bar., Palu Timur",
+      phone: String(devRow?.number ?? ""),
+      sales: agentName,
+    });
+    const sock = sockets.get(deviceId) as unknown as {
+      sendMessage?: (jid: string, content: { image?: Buffer; caption?: string }) => Promise<unknown>;
+    } | null;
+    if (!sock?.sendMessage || !png?.length) return false;
+    const code = String(order.code ?? "");
+    await sock.sendMessage(fromJid, { image: png, caption: kuponCaption(code) });
+    // Simpan file kupon (best-effort) agar bisa dibuka lagi dari laman order.
+    try {
+      const fs = await import("node:fs");
+      const pathMod = await import("node:path");
+      const dir = pathMod.join(process.env.IKARAL_DATA_DIR || ".data", "kupon");
+      fs.mkdirSync(dir, { recursive: true });
+      const file = pathMod.join(dir, `${code.replace(/[^a-zA-Z0-9-]/g, "")}.png`);
+      fs.writeFileSync(file, png);
+      db.prepare(`UPDATE orders SET kupon_path = ? WHERE id = ?`).run(file, String(order.id ?? ""));
+    } catch {
+      /* simpan opsional */
+    }
+    persistOutMessage(db, convoId, `🎟️ Kupon ${code}`, agentName, deviceId, "image", agentId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** NEVRA COD — intercept pesan lokasi & permintaan struk (khusus agent sales). */
 async function handleCodMessage(
   db: ReturnType<typeof getDb>,
@@ -1041,7 +1113,7 @@ async function handleCodMessage(
         db.prepare(
           `UPDATE orders SET location_lat = ?, location_lng = ?, distance_m = ?, ongkir_est = ?, cod_state = 'menunggu_pickup' WHERE id = ?`
         ).run(geo.lat, geo.lng, Math.round(near.distanceM), ongkir.amount, res.orderId);
-        await sendOrderNota(db, deviceId, fromJid, convoId, agentName, agentId, order, settings);
+        await sendOrderKupon(db, deviceId, fromJid, convoId, agentName, agentId, order, settings);
         const ojolMsg = buildOjolMessage({
           storeName: near.store.name,
           storeAddress: near.store.address,
@@ -1072,7 +1144,7 @@ async function handleCodMessage(
       `UPDATE orders SET location_lat = ?, location_lng = ?, distance_m = ?, ongkir_est = ?, cod_state = CASE WHEN cod_state = 'draft' THEN 'struk_terkirim' ELSE cod_state END WHERE id = ?`
     ).run(geo.lat, geo.lng, Math.round(near.distanceM), ongkir.amount, String(latest.id ?? ""));
     await send(codLocationWithOrderText(near.store.name, distText));
-    await sendOrderNota(db, deviceId, fromJid, convoId, agentName, agentId, latest, settings);
+    await sendOrderKupon(db, deviceId, fromJid, convoId, agentName, agentId, latest, settings);
     const ojolMsg = buildOjolMessage({
       storeName: near.store.name,
       storeAddress: near.store.address,
@@ -1862,7 +1934,7 @@ async function maybeAutoReply(
               | Record<string, unknown>
               | undefined;
             if (order) {
-              await sendOrderNota(db, deviceId, fromJid, convoId, String(agent.name ?? "AI"), String(agent.id ?? ""), order, settings);
+              await sendOrderKupon(db, deviceId, fromJid, convoId, String(agent.name ?? "AI"), String(agent.id ?? ""), order, settings);
             }
             // Lokasi sudah ada → kirim pilihan OJOL + tandai menunggu pickup.
             const custLoc = db
@@ -2335,7 +2407,27 @@ function tryCreateOrderFromAi(
   }
   const effQty = Math.min(qty, stock);
   const subtotal = price * effQty;
-  const shipping = subtotal > 150000 ? 0 : 12000;
+  // 11 Okt 2026 (Kapten): ongkir = estimasi tier dari jarak lokasi customer
+  // (konsisten dgn nevra-cod); fallback flat Rp12.000 bila lokasi belum ada.
+  let custLoc: { lat?: number; lng?: number } | undefined;
+  let distM = 0;
+  let ongkirAmt = 0;
+  let shipping = subtotal > 150000 ? 0 : 12000;
+  try {
+    const locRow = db
+      .prepare(`SELECT lat, lng FROM customers WHERE id = ?`)
+      .get(customerId) as { lat?: number; lng?: number } | undefined;
+    if (locRow && locRow.lat != null && locRow.lng != null) {
+      custLoc = locRow;
+      const near = nearestStore({ lat: Number(locRow.lat), lng: Number(locRow.lng) });
+      const est = estimateOngkir(near.distanceM);
+      distM = Math.round(near.distanceM);
+      ongkirAmt = est.amount;
+      shipping = subtotal > 150000 ? 0 : est.amount;
+    }
+  } catch {
+    /* fallback flat */
+  }
   const total = subtotal + shipping;
   const id = `ord_${Math.random().toString(36).slice(2, 10)}`;
   const code = nextInvoiceCode(db);
@@ -2361,6 +2453,20 @@ function tryCreateOrderFromAi(
     now,
     deviceId || String(custDevice?.device_id ?? "")
   );
+  // Simpan titik lokasi + estimasi ongkir ke order (bila lokasi tersedia).
+  if (custLoc && custLoc.lat != null && custLoc.lng != null) {
+    try {
+      db.prepare(`UPDATE orders SET location_lat = ?, location_lng = ?, distance_m = ?, ongkir_est = ? WHERE id = ?`).run(
+        Number(custLoc.lat),
+        Number(custLoc.lng),
+        distM,
+        ongkirAmt,
+        id
+      );
+    } catch {
+      /* lokasi opsional */
+    }
+  }
   // 09 Okt 2026: memory harga — deal dicatat ke customer_deal_logs.
   try {
     db.prepare(
@@ -2428,7 +2534,7 @@ function tryCreateOrderFromAi(
     `${p.name} x${effQty}\n` +
     `Total: Rp${total.toLocaleString("id-ID")}\n\n` +
     `💰 Pembayaran COD: kurir ojol bayar ke toko saat ambil barang, kakak bayar ke kurir saat terima — tidak perlu transfer dulu 😊\n` +
-    `📍 Nota + pilihan OJOL saya kirim setelah ini ya kak.`
+    `📍 Kupon pesanan + pilihan OJOL saya kirim setelah ini ya kak.`
   );
   if (!cAddr || !String(cAddr.address ?? "").trim()) {
     msg += `\n\n📍 Mohon kirim alamat lengkap kamu ya kak (jalan, kelurahan, kecamatan, kota) biar kurir bisa antar pesanan.`;

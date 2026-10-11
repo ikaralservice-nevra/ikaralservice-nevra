@@ -76,14 +76,14 @@ export function identityTemplateText(customerName?: string): string {
       : "Kak";
   return [
     `📝 *Form Data Pesanan iKARAL*`,
-    `Biar nota pesanannya bisa saya siapkan & siap print, lengkapi data ini ya ${nm}:`,
+    `Biar kupon pesanannya bisa saya siapkan, lengkapi data ini ya ${nm}:`,
     ``,
     `1) Nama:`,
     `2) No. HP:`,
     `3) Alamat lengkap (untuk ojol):`,
     `4) Barang yang dipesan:`,
     ``,
-    `Balas dengan format di atas — nanti saya buatkan nota digital siap print-nya ✅`,
+    `Balas dengan format di atas — nanti saya buatkan kupon pesanannya ✅`,
   ].join("\n");
 }
 
@@ -98,7 +98,7 @@ export function codLocationWithOrderText(storeName: string, distLabel: string): 
   return (
     `✅ Lokasi kakak sudah saya terima!\n` +
     `📍 Terdekat dari *${storeName}* (±${distLabel})\n\n` +
-    `🧾 Nota pesanan + pilihan OJOL saya kirim di bawah ya 👇`
+    `🎟️ Kupon pesanan + pilihan OJOL saya kirim di bawah ya 👇`
   );
 }
 
@@ -110,11 +110,16 @@ export function codLocationNoOrderText(
   return (
     `✅ Lokasi kakak sudah saya terima!\n` +
     `📍 Terdekat dari *${storeName}* (±${distLabel}) — area kakak TERLAYANI 👍\n\n` +
-    `Belum ada pesanan aktif di chat ini. Info dulu barang yang mau diambil ya kak, biar saya siapkan notanya.\n\n` +
+    `Belum ada pesanan aktif di chat ini. Info dulu barang yang mau diambil ya kak, biar saya siapkan kupon pesanannya.\n\n` +
     identityTemplateText(customerName)
   );
 }
 
 export function strukCaption(code: string): string {
   return `📄 Nota ${code} — iKARAL. Simpan ya kak 😊`;
+}
+
+/** Kupon order (11 Okt 2026 — perintah Kapten): dikirim saat order dibuat. */
+export function kuponCaption(code: string): string {
+  return `🎟️ Kupon order ${code} — iKARAL. Simpan ya kak 😊`;
 }

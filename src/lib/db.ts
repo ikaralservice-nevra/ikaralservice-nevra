@@ -413,6 +413,8 @@ export function ensureSchema() {
   addColumnIfMissing(conn, "orders", "cod_state", "cod_state TEXT NOT NULL DEFAULT 'draft'");
   addColumnIfMissing(conn, "orders", "cod_courier", "cod_courier TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "orders", "cod_bukti_path", "cod_bukti_path TEXT NOT NULL DEFAULT ''");
+  // 11 Okt 2026 — KUPON ORDER (perintah Kapten): file kupon PNG per order.
+  addColumnIfMissing(conn, "orders", "kupon_path", "kupon_path TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "orders", "ongkir_est", "ongkir_est INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(conn, "orders", "distance_m", "distance_m INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(conn, "customers", "lat", "lat REAL");

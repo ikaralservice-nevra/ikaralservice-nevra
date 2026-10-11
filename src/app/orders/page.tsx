@@ -50,7 +50,7 @@ export default function OrdersPage() {
   const [me, setMe] = useState<{ role: string } | null>(null);
 
   const load = useCallback(async () => {
-    const params: { q?: string; status?: string } = {};
+    const params: { q?: string; status?: string; scope?: string } = { scope: "active" };
     if (q) params.q = q;
     if (filter !== "all") params.status = filter;
     const res = await api.orders(params);
@@ -130,7 +130,7 @@ export default function OrdersPage() {
     <div className="space-y-6">
       <PageHeader
         title="Orders"
-        description="Pantau dan kelola semua pesanan masuk."
+        description="Pesanan aktif (belum transaksi). Order yang sudah dibayar otomatis pindah ke halaman Penjualan sebagai omset."
       />
 
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
@@ -139,16 +139,14 @@ export default function OrdersPage() {
           <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Cari kode order atau pelanggan…" className="pl-9" />
         </div>
         <Select value={filter} onChange={(e) => setFilter(e.target.value)} className="sm:w-48">
-          <option value="all">Semua Status</option>
+          <option value="all">Semua Status (aktif)</option>
           <option value="created">Baru</option>
           <option value="pending_payment">Menunggu Bayar</option>
-          <option value="paid">Lunas (Transaksi)</option>
-          <option value="shipped">Dikirim</option>
-          <option value="completed">Selesai</option>
           <option value="cancelled">Batal</option>
-          <option value="refunded">Refund</option>
-          <option value="expired">Kedaluwarsa</option>
         </Select>
+        <a href="/sales" className="shrink-0">
+          <Button variant="outline" className="w-full">🛒 Lihat Penjualan →</Button>
+        </a>
       </div>
 
       {loading ? (
@@ -161,7 +159,7 @@ export default function OrdersPage() {
         <EmptyState
           icon={<ShoppingCart className="h-6 w-6" />}
           title="Belum ada order"
-          description="Order dari chatbot dan agent akan muncul di sini."
+          description="Order dari chatbot dan agent muncul di sini. Setelah transaksi selesai, kupon order pindah ke halaman Penjualan."
         />
       ) : (
         <Table>
@@ -364,6 +362,12 @@ export default function OrdersPage() {
               </a>
               <a href={`/api/orders/${encodeURIComponent(detail.id)}/nota?format=pdf`} download={`${detail.code}.pdf`}>
                 <Button variant="secondary" size="sm"><Download className="h-3.5 w-3.5" /> Download PDF</Button>
+              </a>
+              <a href={`/api/orders/${encodeURIComponent(detail.id)}/kupon?format=png`} target="_blank" rel="noreferrer">
+                <Button variant="outline" size="sm">🎟️ Kupon Order</Button>
+              </a>
+              <a href={`/api/orders/${encodeURIComponent(detail.id)}/stiker?format=html`} target="_blank" rel="noreferrer">
+                <Button variant="outline" size="sm">🖨️ Cetak Stiker</Button>
               </a>
             </div>
           </div>

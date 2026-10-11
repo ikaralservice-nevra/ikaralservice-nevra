@@ -33,6 +33,14 @@ export async function GET(req: NextRequest) {
     sql += ` AND o.status = ?`;
     params.push(status);
   }
+  // 11 Okt 2026 — KUPON ORDER (perintah Kapten): pemisahan laman Order (aktif)
+  // vs Penjualan (transaksi/omset). scope=active|transacted.
+  const scope = searchParams.get("scope")?.trim() ?? "";
+  if (scope === "active") {
+    sql += ` AND o.status NOT IN ('paid','shipped','completed')`;
+  } else if (scope === "transacted") {
+    sql += ` AND o.status IN ('paid','shipped','completed')`;
+  }
   if (from) {
     sql += ` AND o.created_at >= ?`;
     params.push(new Date(from).toISOString());

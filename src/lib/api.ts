@@ -207,7 +207,7 @@ export const api = {
       }),
 
   // Orders
-  orders: (params: { q?: string; status?: string; from?: string; to?: string } = {}) =>
+  orders: (params: { q?: string; status?: string; from?: string; to?: string; scope?: string } = {}) =>
     request<{ orders: Order[] }>(`/api/orders${query(params)}`),
   updateOrderStatus: (id: string, status: string) =>
     request<{ order: Order }>(`/api/orders/${id}`, {
