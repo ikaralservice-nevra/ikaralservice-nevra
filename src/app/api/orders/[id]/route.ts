@@ -61,17 +61,48 @@ export async function PATCH(
   db.prepare(`UPDATE orders SET status = ?, paid_at = ? WHERE id = ?`).run(status, paidAt, id);
 
   // Bot Telegram: transaksi deal (uang masuk) — saat admin tandai paid.
+  // 12 Okt 2026 (perintah Kapten): log penjualan mencantumkan nama AI agent penjual.
   if (status === "paid" && !wasPaid) {
     try {
       const cust = db.prepare(`SELECT name FROM customers WHERE id = ?`).get(String(existing.customer_id)) as
         | { name?: string }
         | undefined;
+      const soldBy = resolveAgentName(db, String(existing.assigned_agent_id ?? ""));
       monitorEvent(
         "order_paid",
         `💵 DEAL ${String(existing.code)}`,
-        `Total Rp${Number(existing.total).toLocaleString("id-ID")} · ${String(cust?.name ?? "")}`,
-        { code: String(existing.code), total: Number(existing.total), customer: String(cust?.name ?? "") }
+        `Total Rp${Number(existing.total).toLocaleString("id-ID")} · ${String(cust?.name ?? "")}${soldBy ? ` · AI ${soldBy}` : ""}`,
+        { code: String(existing.code), total: Number(existing.total), customer: String(cust?.name ?? ""), aiAgent: soldBy || null }
       );
+      // Info log penjualan (audit-log): siapa/apa yang terjual & AI agent-nya.
+      try {
+        const itemNames = (() => {
+          try {
+            return (JSON.parse(String(existing.items)) as { productName?: string; qty?: number }[]).map(
+              (it) => `${String(it.productName ?? "")} x${Number(it.qty ?? 1)}`
+            );
+          } catch {
+            return [];
+          }
+        })();
+        db.prepare(`INSERT INTO audit_logs (id, actor, action, target, detail, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+          .run(
+            `log_${Math.random().toString(36).slice(2, 10)}`,
+            String(__auth.userId),
+            "order_sold",
+            String(existing.code),
+            JSON.stringify({
+              total: Number(existing.total),
+              customer: String(cust?.name ?? ""),
+              aiAgent: soldBy || null,
+              items: itemNames,
+            }),
+            req.headers.get("x-forwarded-for") ?? "127.0.0.1",
+            new Date().toISOString()
+          );
+      } catch {
+        /* audit log tidak boleh menggagalkan transaksi */
+      }
     } catch { /* ignore */ }
   }
 
@@ -88,6 +119,21 @@ export async function PATCH(
     .get(id) as Record<string, unknown>;
 
   return NextResponse.json({ order: mapOrder(row) });
+}
+
+/** Nama penjual untuk log penjualan: coba AI agent (aia_*) lalu human agent. */
+function resolveAgentName(db: ReturnType<typeof getDb>, agentId: string): string {
+  const id = String(agentId ?? "").trim();
+  if (!id) return "";
+  try {
+    const ai = db.prepare(`SELECT name FROM ai_agents WHERE id = ?`).get(id) as { name?: string } | undefined;
+    if (ai?.name) return String(ai.name);
+  } catch { /* lanjut */ }
+  try {
+    const ag = db.prepare(`SELECT name FROM agents WHERE id = ?`).get(id) as { name?: string } | undefined;
+    if (ag?.name) return String(ag.name);
+  } catch { /* lewati */ }
+  return "";
 }
 
 async function notifyOrderPaid(db: ReturnType<typeof getDb>, orderId: string) {

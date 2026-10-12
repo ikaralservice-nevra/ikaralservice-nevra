@@ -2486,10 +2486,9 @@ function tryCreateOrderFromAi(
     /* memory deal opsional */
   }
   db.prepare(`UPDATE customers SET last_activity = ? WHERE id = ?`).run(now, customerId);
-  // 08 Sep 2026: potong stok & tambah sold saat order dibuat (perintah Kapten).
-  try {
-    db.prepare(`UPDATE products SET stock = MAX(0, stock - ?), sold = sold + ? WHERE id = ?`).run(effQty, effQty, String(p.id));
-  } catch { /* stok aman */ }
+  // 12 Okt 2026 (perintah Kapten): stok & sold TIDAK dipotong saat order dibuat —
+  // order hanya mencatat status. Stok, sold, dan omzet dipotong SEKALI saat order
+  // bertransisi ke "paid"/terjual (lihat /api/orders/[id] & /api/wa/payment-webhook).
   // 08 Sep 2026: alert Telegram utk SETIAP order masuk (admin siapkan barang) —
   // sebelumnya hanya order ≥ 500rb. Perintah Kapten.
   try {
