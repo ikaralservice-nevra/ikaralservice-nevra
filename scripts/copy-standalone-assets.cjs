@@ -15,6 +15,17 @@ function copyDirectory(source, target) {
 copyDirectory(path.join(root, "public"), path.join(standalone, "public"));
 copyDirectory(path.join(root, ".next", "static"), path.join(standalone, ".next", "static"));
 
+// 12 Okt 2026 (fix nota PDF / perintah Kapten): pdfkit memuat font standar secara
+// DINAMIS saat runtime (import ./standard-fonts/*.cjs). File ini tidak ter-trace oleh
+// Next standalone sehingga buildNotaPdf() gagal dengan
+// "Cannot find module .../standard-fonts/Helvetica.cjs" (nota PDF tidak terkirim).
+// Salin folder font dari node_modules asli agar nota produksi berfungsi.
+const pdfkitFonts = path.join(root, "node_modules", "pdfkit", "js", "standard-fonts");
+if (fs.existsSync(pdfkitFonts)) {
+  copyDirectory(pdfkitFonts, path.join(standalone, "node_modules", "pdfkit", "js", "standard-fonts"));
+  console.log("Standalone assets copied: pdfkit standard-fonts");
+}
+
 // Secret runtime hanya dibaca oleh systemd EnvironmentFile dari root deploy.
 // Jangan ikut mengirim .env ke artefak standalone.
 for (const secretFile of [".env", ".env.local", ".env.production"]) {
