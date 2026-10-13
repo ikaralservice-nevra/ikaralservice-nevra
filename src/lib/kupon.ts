@@ -162,7 +162,7 @@ export function buildKuponSvg(input: KuponInput): string {
     );
     y += 50;
   };
-  row("No. Kupon:", input.code || "-", { bold: true, fill: "#222222", size: 36 });
+  row("No. Nota:", input.code || "-", { bold: true, fill: "#222222", size: 36 });
   row("Tanggal:", fmtDateWita(input.createdAt));
   row("Pelanggan:", input.customerName || "Pelanggan");
   {
@@ -177,12 +177,20 @@ export function buildKuponSvg(input: KuponInput): string {
   row("Total:", `${fmtRp(input.total)}  (${String(input.paymentMethod || "COD").toUpperCase()})`, { bold: true, fill: RED, size: 38 });
   row("Status:", statusLabel, { bold: true, fill: RED });
 
+  // ── Petunjuk pengambilan OJOL (13 Okt 2026 — perintah Kapten: kupon dikirim
+  //    pelanggan ke driver ojol; admin toko mencocokkan No. Nota dgn transaksi) ──
+  const hintY = Math.min(812, y + 16);
+  parts.push(
+    `<text x="${LX}" y="${hintY}" font-size="28" font-weight="bold" fill="${RED}">Untuk penjemputan: kirim/tunjukkan kupon ini ke driver ojol.</text>`
+  );
+
   // ── Syarat & ketentuan (fungsi kupon order) ──
   const skY = H - PAD - 236;
   parts.push(`<text x="${LX}" y="${skY}" font-size="36" font-weight="bold" fill="${RED_DARK}">Syarat dan ketentuan:</text>`);
   const sk = [
-    "Kupon ini bukti pesanan (belum transaksi). Pembayaran COD dilakukan saat barang diterima.",
-    "Simpan kupon sampai pesanan selesai ya Kak.",
+    "Kirim/tunjukkan kupon ini ke driver ojol saat pengambilan.",
+    "Admin mencocokkan No. Nota kupon dengan data transaksi.",
+    "COD: kurir bayar ke toko; kakak bayar ke kurir saat terima.",
   ];
   let sy = skY + 54;
   for (const s of sk) {

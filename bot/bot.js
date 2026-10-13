@@ -256,6 +256,8 @@ const IMPORTANT_TYPES = new Set([
   "disappointed",
   "ai_no_response",
   "new_incoming",
+  "form_komplain",
+  "form_komplain_diterima",
 ]);
 
 // ── 31 Agu 2026: pemetaan device → nomor & cabang ──────────────────────
@@ -387,6 +389,8 @@ async function pollEvents() {
         angry_customer: "😡", want_human: "👤", disappointed: "😞",
         ai_no_response: "🤖",
         new_incoming: "📥",
+        form_komplain: "📋",
+        form_komplain_diterima: "✅",
       }[String(r.type)] ?? "📌";
       // 31 Agu 2026: sebut cabang + nomor pada notifikasi event (jika payload punya deviceId).
       const di = deviceInfoOf(db, devById, String(r.payload ?? "{}"));

@@ -119,7 +119,10 @@ export function strukCaption(code: string): string {
   return `📄 Nota ${code} — iKARAL. Simpan ya kak 😊`;
 }
 
-/** Kupon order (11 Okt 2026 — perintah Kapten): dikirim saat order dibuat. */
+/** Kupon order (11 Okt 2026 — perintah Kapten; 13 Okt 2026: petunjuk ojol). */
 export function kuponCaption(code: string): string {
-  return `🎟️ Kupon order ${code} — iKARAL. Simpan ya kak 😊`;
+  return (
+    `🎟️ Kupon order ${code} — iKARAL\n` +
+    `Kirim/tunjukkan kupon ini ke driver ojol saat pengambilan barang ya kak 😊`
+  );
 }

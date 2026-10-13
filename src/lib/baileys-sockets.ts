@@ -1,5 +1,5 @@
 import path from "node:path";
-import { WA_SESSIONS_DIR } from "./runtime-paths";
+import { WA_SESSIONS_DIR, RUNTIME_DATA_DIR } from "./runtime-paths";
 import { getDb } from "./db";
 import {
   callChat,
@@ -17,7 +17,7 @@ import {
   setDeviceStatus,
 } from "./wa";
 import { monitorEvent } from "./monitor";
-import { emitRiskEvents } from "./detect-risk";
+import { emitRiskEvents, scanRiskSignals } from "./detect-risk";
 import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
 import { buildProdukPriceContext, lookupProdukImage, fetchProdukImageBase64 } from "./produk-pricelist";
@@ -35,7 +35,8 @@ import {
   kuponCaption,
 } from "./nevra-cod/flow";
 import { searchKnowledge } from "./web-search";
-import { saveIncomingMessageMedia } from "./message-media";
+import { saveIncomingMessageMedia, readMessageMedia } from "./message-media";
+import { extractOcrText } from "./ocr";
 import { getAgentDataAccess, getAgentProductScope, productIsInAgentScope, type AgentProductScope } from "./agent-api";
 
 // Dynamic import to keep Baileys out of the client bundle (server only).
@@ -315,18 +316,10 @@ export async function startQrSession(deviceId: string): Promise<string | null> {
         // menggagalkan pencatatan teks/caption dan auto-reply AI.
         if (info.kind === "image") {
           try {
-            const mediaSock = sock as unknown as {
-              downloadMediaMessage?: (m: unknown, t?: string, o?: Record<string, unknown>, p?: Record<string, unknown>) => Promise<Buffer>;
-            };
-            if (!mediaSock?.downloadMediaMessage) throw new Error("socket tidak siap unduh media");
-            // 25 Sep 2026 (fix): Baileys butuh objek pesan PENUH (msg) — lewatkan msg
-            // (bukan raw.message) agar mediaType berhasil dideteksi & buffer tidak kosong.
-            // Fallback: kalau hasil kosong, coba pakai content (msg.message) langsung.
-            let imageBuffer = await mediaSock.downloadMediaMessage(msg, "buffer", {}, {});
-            if (!imageBuffer || imageBuffer.length === 0) {
-              imageBuffer = await mediaSock.downloadMediaMessage({ message: content } as unknown as Parameters<NonNullable<typeof mediaSock.downloadMediaMessage>>[0], "buffer", {}, {});
-            }
-            if (!imageBuffer || imageBuffer.length === 0) throw new Error("buffer media kosong");
+            // 13 Okt 2026 (fix produksi): Baileys v7 TIDAK punya sock.downloadMediaMessage —
+            // pakai export downloadMediaMessage dari paket baileys. Sebelumnya 0/122 gambar
+            // WA pernah tersimpan (hanya IG) & vision WA ikut gagal diam-diam.
+            const imageBuffer = await downloadWaMedia(msg, content);
             storedMedia = await saveIncomingMessageMedia(
               imageBuffer,
               info.media?.mediaType || "image/jpeg",
@@ -1000,6 +993,135 @@ async function sendOrderKupon(
   }
 }
 
+/** Download media WA via export Baileys (13 Okt 2026 — fix produksi: sock.downloadMediaMessage
+ *  TIDAK ADA di baileys v7 → 0 gambar WA tersimpan). Coba objek WAMessage penuh dulu,
+ *  lalu fallback { message: content }. */
+async function downloadWaMedia(msg: unknown, content: unknown): Promise<Buffer> {
+  const b = (await loadBaileys()) as unknown as {
+    downloadMediaMessage?: (
+      m: unknown,
+      t: string,
+      o: Record<string, unknown>,
+      ctx?: Record<string, unknown>
+    ) => Promise<Buffer>;
+  };
+  if (!b?.downloadMediaMessage) throw new Error("downloadMediaMessage tidak tersedia");
+  let lastErr: unknown = null;
+  for (const m of [msg, { message: content }]) {
+    try {
+      const buf = await b.downloadMediaMessage(m, "buffer", {}, {});
+      if (buf && buf.length) return buf;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("gagal unduh media");
+}
+
+/** FORM KOMPLAIN (13 Okt 2026, perintah Kapten): PDF formulir komplain — HANYA
+ *  dikirim bila syarat terpenuhi: pelanggan sangat marah + sudah kirim foto nota
+ *  + nota menyatakan barang bergaransi. */
+async function sendComplaintForm(
+  db: ReturnType<typeof getDb>,
+  deviceId: string,
+  fromJid: string,
+  convoId: string,
+  agentName: string,
+  agentId: string
+): Promise<boolean> {
+  try {
+    const fs = await import("node:fs");
+    const pathMod = await import("node:path");
+    const file = pathMod.join(RUNTIME_DATA_DIR, "forms", "form-komplain-ikaral.pdf");
+    if (!fs.existsSync(file)) {
+      logAutoReply("form-missing", convoId, "", deviceId, file);
+      return false;
+    }
+    const pdf = fs.readFileSync(file);
+    if (!pdf?.length) return false;
+    const sock = sockets.get(deviceId) as unknown as {
+      sendMessage?: (jid: string, content: {
+        document?: Buffer; fileName?: string; mimetype?: string; caption?: string;
+      }) => Promise<unknown>;
+    } | null;
+    if (!sock?.sendMessage) return false;
+    await sock.sendMessage(fromJid, {
+      document: pdf,
+      fileName: "Form-Komplain-iKaral.pdf",
+      mimetype: "application/pdf",
+      caption:
+        "📋 Formulir Komplain iKARAL\n" +
+        "Mohon diisi lengkap (data & identitas kakak), lalu kirim kembali ke chat ini ya kak. " +
+        "Setelah form kami terima, admin akan memeriksa dan menghubungi kakak. 🙏",
+    });
+    persistOutMessage(db, convoId, "📋 Formulir Komplain iKARAL (PDF)", agentName, deviceId, "document", agentId);
+    return true;
+  } catch (e) {
+    logAutoReply("form-error", convoId, "", deviceId, String(e).slice(0, 160));
+    return false;
+  }
+}
+
+/** Gambar (foto nota) terakhir dari pelanggan dalam 72 jam — syarat form komplain. */
+function latestInboundImage(
+  db: ReturnType<typeof getDb>,
+  convoId: string
+): { mediaPath: string; mime: string } | null {
+  const rows = db
+    .prepare(
+      `SELECT media_path, media_mime, created_at FROM messages
+       WHERE conversation_id = ? AND direction = 'in' AND kind = 'image'
+       ORDER BY created_at DESC LIMIT 6`
+    )
+    .all(convoId) as { media_path?: string; media_mime?: string; created_at?: string }[];
+  const cutoff = Date.now() - 72 * 3600 * 1000;
+  for (const r of rows) {
+    const ts = new Date(String(r.created_at ?? "")).getTime();
+    if (Number.isFinite(ts) && ts < cutoff) continue;
+    const p = String(r.media_path ?? "").trim();
+    if (!p) continue;
+    return { mediaPath: p, mime: String(r.media_mime || "image/jpeg") };
+  }
+  return null;
+}
+
+/** Cek nota + garansi pada foto nota (OCR Tesseract lokal; fallback vision agent). */
+async function notaGaransiCheck(
+  agent: Record<string, unknown>,
+  nota: { mediaPath: string; mime: string }
+): Promise<boolean> {
+  const check = (t: string) => {
+    const s = String(t || "").toLowerCase();
+    const isNota = /(nota|struk|invoice|servis|service|i\s?karal)/.test(s);
+    const hasGaransi = /(garansi|bergaransi|warranty|gw\s?\d)/.test(s);
+    return isNota && hasGaransi;
+  };
+  try {
+    const buf = await readMessageMedia(nota.mediaPath);
+    let text = "";
+    try {
+      text = await extractOcrText(buf, "ind+eng");
+    } catch { /* lanjut ke fallback */ }
+    if (check(text)) return true;
+    const provider = String(agent.provider ?? "deepseek") as AiProviderId;
+    const model = String(agent.model ?? "").trim() || providerModels(provider)[0];
+    const res = await callVision(
+      provider,
+      model,
+      "Kamu membaca foto nota servis pelanggan iKaral.",
+      "Jawab HANYA format: NOTA=YA/TIDAK; GARANSI=YA/TIDAK. NOTA=YA jika gambar adalah nota/struk servis. " +
+        "GARANSI=YA jika pada nota TERTULIS keterangan garansi (mis. \"garansi 30 hari\", \"bergaransi\", \"warranty\").",
+      [{ data: buf.toString("base64"), mediaType: nota.mime || "image/jpeg" }],
+      120,
+      0
+    );
+    const up = String(res || "").toUpperCase();
+    return /NOTA\s*=\s*YA/.test(up) && /GARANSI\s*=\s*YA/.test(up);
+  } catch {
+    return false;
+  }
+}
+
 /** NEVRA COD — intercept pesan lokasi & permintaan struk (khusus agent sales). */
 async function handleCodMessage(
   db: ReturnType<typeof getDb>,
@@ -1257,6 +1379,81 @@ async function maybeAutoReply(
       | Record<string, unknown>
       | undefined;
 
+    // FORM KOMPLAIN (13 Okt 2026): (a) pelanggan mengirim BALIK form terisi →
+    // konfirmasi otomatis "sudah diterima"; (b) foto nota menyusul → kirim form
+    // bila syarat (marah + nota + garansi) terpenuhi.
+    try {
+      if (!agentAllowsAction(agent, "create_order")) {
+        let cTags: string[] = [];
+        try {
+          cTags = JSON.parse(String(convo?.tags ?? "[]")) as string[];
+        } catch {
+          cTags = [];
+        }
+        const isReturnFile = info?.kind === "document" || info?.kind === "image";
+        if (cTags.includes("form_komplain") && !cTags.includes("form_diterima") && isReturnFile) {
+          const ack =
+            "✅ Form komplain kakak sudah kami terima ya kak. Tim kami akan memeriksa dan menghubungi kakak secepatnya — mohon ditunggu 🙏";
+          const ready = await waitForDeviceConnected(deviceId, 5000);
+          if (ready) {
+            const sentAck = await sendTextMessage(deviceId, fromJid, ack);
+            if (sentAck) {
+              persistOutMessage(db, convoId, ack, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+              const newTags = Array.from(new Set([...cTags, "form_diterima"]));
+              db.prepare(
+                `UPDATE conversations SET tags = ?, last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+              ).run(JSON.stringify(newTags), ack, new Date().toISOString(), convoId);
+              try {
+                monitorEvent(
+                  "form_komplain_diterima",
+                  `📥 Form komplain DITERIMA kembali: ${customerName}`,
+                  "Pelanggan mengirim balik form komplain — lanjutkan pemeriksaan oleh admin.",
+                  { customerId, convoId, deviceId }
+                );
+              } catch { /* notif opsional */ }
+            }
+          }
+          return;
+        }
+        if (!cTags.includes("form_komplain") && info?.kind === "image") {
+          // Foto nota menyusul (mis. setelah handoff) → cek syarat form komplain.
+          let angryRecent = false;
+          try {
+            const recent = db
+              .prepare(
+                `SELECT body FROM messages
+                 WHERE conversation_id = ? AND direction = 'in' AND created_at > ?
+                 ORDER BY created_at DESC LIMIT 8`
+              )
+              .all(convoId, new Date(Date.now() - 48 * 3600 * 1000).toISOString()) as { body?: string }[];
+            const recentStr = recent.map((r) => String(r.body ?? "")).join(" ");
+            const rRisk = scanRiskSignals(recentStr);
+            angryRecent = rRisk.angry_customer || rRisk.rude_words || rRisk.disappointed;
+          } catch { /* aman */ }
+          if (angryRecent) {
+            const fNota2 = latestInboundImage(db, convoId);
+            if (fNota2 && (await notaGaransiCheck(agent, fNota2))) {
+              const sentForm2 = await sendComplaintForm(
+                db, deviceId, fromJid, convoId, String(agent.name ?? "AI"), String(agent.id ?? "")
+              );
+              if (sentForm2) {
+                const newTags = Array.from(new Set([...cTags, "form_komplain"]));
+                db.prepare(`UPDATE conversations SET tags = ? WHERE id = ?`).run(JSON.stringify(newTags), convoId);
+                try {
+                  monitorEvent(
+                    "form_komplain",
+                    `📋 Form komplain DIKIRIM (nota menyusul): ${customerName}`,
+                    "Syarat terpenuhi setelah handoff — form dikirim, menunggu dikembalikan pelanggan.",
+                    { customerId, convoId, deviceId }
+                  );
+                } catch { /* notif opsional */ }
+              }
+            }
+          }
+        }
+      }
+    } catch { /* form opsional */ }
+
     // Human handoff aktif → AI diam, manusia yang balas.
     if (Number(convo?.handoff ?? 0) === 1) return;
 
@@ -1298,6 +1495,45 @@ async function maybeAutoReply(
       db.prepare(
         `UPDATE conversations SET handoff = 1, unread = unread + 1, status = 'unread' WHERE id = ?`
       ).run(convoId);
+
+      // FORM KOMPLAIN (13 Okt 2026, perintah Kapten): berikan formulir HANYA bila
+      // pelanggan sangat marah + sudah kirim foto nota + nota menyatakan bergaransi.
+      let sFormSent = false;
+      try {
+        if (!agentAllowsAction(agent, "create_order")) {
+          let fTags: string[] = [];
+          try {
+            fTags = JSON.parse(String(convo?.tags ?? "[]")) as string[];
+          } catch {
+            fTags = [];
+          }
+          if (!fTags.includes("form_komplain")) {
+            const fRisk = scanRiskSignals(body);
+            const veryAngry = fRisk.angry_customer || fRisk.rude_words || fRisk.disappointed;
+            if (veryAngry) {
+              const fNota = latestInboundImage(db, convoId);
+              if (fNota && (await notaGaransiCheck(agent, fNota))) {
+                sFormSent = await sendComplaintForm(
+                  db, deviceId, fromJid, convoId, String(agent.name ?? "AI"), String(agent.id ?? "")
+                );
+                if (sFormSent) {
+                  const newTags = Array.from(new Set([...fTags, "form_komplain"]));
+                  db.prepare(`UPDATE conversations SET tags = ? WHERE id = ?`).run(JSON.stringify(newTags), convoId);
+                  try {
+                    monitorEvent(
+                      "form_komplain",
+                      `📋 Form komplain DIKIRIM: ${customerName}`,
+                      "Syarat terpenuhi (sangat marah + foto nota + garansi) — menunggu form dikembalikan pelanggan",
+                      { customerId, convoId, deviceId }
+                    );
+                  } catch { /* notif opsional */ }
+                }
+              }
+            }
+          }
+        }
+      } catch { /* form opsional — jangan blok jalur komplain */ }
+
       // Bot Telegram: butuh campur tangan manusia.
       try {
         monitorEvent(
@@ -1327,7 +1563,8 @@ async function maybeAutoReply(
           `🕐 Waktu: ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Makassar" })}\n` +
           `📝 Isi pesan:\n"${body.slice(0, 500)}"\n` +
           `━━━━━━━━━━━━━━━━\n` +
-          `ℹ️ Agent: ${String(agent.name ?? "AI")} — chat sudah dialihkan ke manusia.`;
+          `ℹ️ Agent: ${String(agent.name ?? "AI")} — chat sudah dialihkan ke manusia.` +
+          `\n📋 Form komplain: ${sFormSent ? "SUDAH DIKIRIM otomatis (syarat terpenuhi) — tunggu pelanggan mengirim balik." : "belum dikirim (syarat: sangat marah + foto nota bergaransi belum lengkap)."}`;
         let owners: string[] = [];
         try {
           owners = JSON.parse(String(settings?.owner_wa_numbers ?? "[]"));
@@ -1344,9 +1581,11 @@ async function maybeAutoReply(
               await sendTextMessage(deviceId, owJid, tckText);
             } catch { /* per owner */ }
           }
-          const confirmMsg =
-            `Baik kak, komplain kakak akan saya teruskan ke admin, mohon ditunggu ya 🙏\n` +
-            `Komplain kakak sudah tercatat dengan tiket #${tck} — admin akan segera menghubungi.`;
+          const confirmMsg = sFormSent
+            ? `Baik kak, komplain kakak sudah saya catat dengan tiket #${tck} 🙏\n` +
+              `📋 Mohon isi formulir komplain yang saya kirim di atas ya kak, lalu kirimkan kembali ke chat ini. Setelah form kami terima, admin akan segera memeriksa & menghubungi kakak.`
+            : `Baik kak, komplain kakak akan saya teruskan ke admin, mohon ditunggu ya 🙏\n` +
+              `Komplain kakak sudah tercatat dengan tiket #${tck} — admin akan segera menghubungi.`;
           const sentC = await sendTextMessage(deviceId, fromJid, confirmMsg);
           if (sentC) {
             persistOutMessage(db, convoId, confirmMsg, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
@@ -1616,29 +1855,10 @@ async function maybeAutoReply(
     const isDoc = info?.kind === "document";
     if ((isImage || isAudio || isDoc) && rawMsg) {
       try {
-        const sock = sockets.get(deviceId) as unknown as {
-          downloadMediaMessage?: (
-            m: unknown,
-            t?: string,
-            o?: Record<string, unknown>,
-            p?: Record<string, unknown>
-          ) => Promise<Buffer>;
-        } | null;
-        if (!sock?.downloadMediaMessage) throw new Error("socket tidak siap");
-        // 2 Okt 2026 (B1): fallback ganda seperti jalur simpan gambar — objek pesan
-        // penuh dulu, lalu {message: content}. Voice note sebelumnya gagal diam-diam
-        // (catch bisu) → sekarang buffer kosong = error jelas + tercatat di log.
-        let buffer = await sock.downloadMediaMessage(rawMsg, "buffer", {}, {});
-        if (!buffer || buffer.length === 0) {
-          const contentMsg = (rawMsg as { message?: unknown }).message;
-          if (!contentMsg) throw new Error("konten media tidak ada pada pesan");
-          buffer = await sock.downloadMediaMessage(
-            { message: contentMsg } as unknown as Parameters<NonNullable<typeof sock.downloadMediaMessage>>[0],
-            "buffer",
-            {},
-            {}
-          );
-        }
+        // 13 Okt 2026 (fix): pakai export downloadMediaMessage (sock method tidak ada di v7).
+        const contentMsg = (rawMsg as { message?: unknown }).message;
+        if (!contentMsg) throw new Error("konten media tidak ada pada pesan");
+        const buffer = await downloadWaMedia(rawMsg, contentMsg);
         if (!buffer || buffer.length === 0) throw new Error("buffer media kosong");
         const fallbackMime = isImage
           ? "image/jpeg"

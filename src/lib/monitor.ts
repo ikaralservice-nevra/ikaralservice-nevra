@@ -43,6 +43,8 @@ export type MonitorEventType =
   | "cod_location"
   | "order_pending_location"
   | "daily_recap"
+  | "form_komplain"
+  | "form_komplain_diterima"
   | "new_incoming";
 
 export function monitorEvent(
