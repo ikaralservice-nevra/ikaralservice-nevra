@@ -1,8 +1,8 @@
 /**
  * ── INTEGRASI HARGA GUDANG ICIS (produk.ikaral.id) — 4 Okt 2026, perintah Kapten ──
- * Agent Nevra (sales WA) ambil HARGA JUAL dari sistem gudang produk.ikaral.id:
- *   1. /api/v1/public/search      → katalog (punya foto) → harga jual + foto
- *   2. /api/v1/public/master-data → stok internal tanpa foto → harga jual saja
+ * Agent Nevra (sales WA) mengambil NAMA, STOK, HARGA JUAL, dan FOTO dari API
+ * live produk.ikaral.id. Endpoint `/search` menjadi satu-satunya sumber yang
+ * membawa field stok dan foto; `/master-data` tidak dipakai untuk keputusan penjualan.
  * YANG TIDAK DIAMBIL (sesuai perintah): pricelist service Apple/Android
  * (harga service iPhone/Apple devices TIDAK dipakai agent — tetap di sistem service).
  * Aksesoris boleh memakai harga jual; UNIT PERANGKAT UTUH (iPhone/iPad utuh, HP utuh)
@@ -12,13 +12,15 @@
 import { getDb } from "./db";
 import { decryptSecret } from "./crypto";
 
-const CACHE_MS = 10 * 60 * 1000;
-const TIMEOUT_MS = 20000;
+const CACHE_MS = 60 * 1000;
+const TIMEOUT_MS = 7000;
 
 export interface ProdukItem {
+  externalId?: string;
   name: string;
   price: number;
   stock: number;
+  stockKnown: boolean;
   imageUrl: string | null;
   description: string;
   formattedPrice: string;
@@ -83,9 +85,11 @@ const fmt = (n: number) => `Rp${Math.round(n).toLocaleString("id-ID")}`;
 
 async function apiGet(path: string): Promise<any | null> {
   const { base, token } = getProdukConfig();
+  // Nevra hanya boleh memakai data API terautentikasi — jangan fallback anonim/lokal.
+  if (!token) return null;
   try {
     const headers: Record<string, string> = { Accept: "application/json" };
-    if (token) headers["x-api-key"] = token;
+    headers["x-api-key"] = token;
     const res = await fetch(`${base}${path}`, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
     if (!res.ok) return null;
     return await res.json();
@@ -101,14 +105,19 @@ function normalizeProduk(json: any, withImage: boolean): ProdukItem[] {
     if (!it || typeof it !== "object") continue;
     const name = String(it.name ?? "").trim();
     const price = Number(it.sellPrice ?? 0);
+    const rawStock = it.stock;
+    const parsedStock = Number(rawStock);
+    const stockKnown = rawStock !== undefined && rawStock !== null && String(rawStock).trim() !== "" && Number.isFinite(parsedStock);
     if (!name || !(price > 0)) continue;
     if (isDeviceUnit(name) || SERVICE_WORDS.test(name)) continue;
     // 09 Okt 2026 (perintah Kapten): sparepart Apple/iPhone DIBLOKIR dari Nevra.
     if (isAppleRepairPart(name)) continue;
     out.push({
+      externalId: String(it.id ?? "").trim() || undefined,
       name,
       price,
-      stock: Number(it.stock ?? 0) || 0,
+      stock: stockKnown ? Math.max(0, parsedStock) : 0,
+      stockKnown,
       imageUrl: withImage ? String(it.imageUrl ?? it.thumbnailUrl ?? "") || null : null,
       description: String(it.description ?? "").trim(),
       formattedPrice: String(it.formattedPrice ?? "") || fmt(price),
@@ -117,12 +126,13 @@ function normalizeProduk(json: any, withImage: boolean): ProdukItem[] {
   return out;
 }
 
-export async function searchProdukCatalog(q: string, limit = 15): Promise<ProdukItem[]> {
-  const cached = queryCache.get(q);
-  if (cached && Date.now() - cached.at < CACHE_MS) return cached.items;
+export async function searchProdukCatalog(q: string, limit = 15, fresh = false): Promise<ProdukItem[]> {
+  const cacheKey = String(q ?? "").trim().toLowerCase();
+  const cached = queryCache.get(cacheKey);
+  if (!fresh && cached && Date.now() - cached.at < CACHE_MS) return cached.items;
   const json = await apiGet(`/api/v1/public/search?q=${encodeURIComponent(q)}&limit=${limit}`);
   const items = normalizeProduk(json, true);
-  queryCache.set(q, { at: Date.now(), items });
+  queryCache.set(cacheKey, { at: Date.now(), items });
   for (const it of items) {
     if (it.imageUrl) imageMap.set(it.name.toLowerCase(), it.imageUrl);
   }
@@ -134,22 +144,50 @@ export async function searchProdukMaster(q: string, limit = 30): Promise<ProdukI
   return normalizeProduk(json, false);
 }
 
-/* ── Kata kunci dari pesan customer ── */
-
-const KW_STOP = new Set([
-  "harga", "berapa", "ganti", "service", "servis", "lcd", "layar", "baterai", "batre",
-  "battery", "kaca", "back", "glass", "kamera", "speaker", "konektor", "charger",
-  "kabel", "tombol", "home", "flexi", "housing", "kak", "bang", "min", "gan", "saya",
-  "mau", "ingin", "beli", "estimasi", "biaya", "ongkos", "pasang", "perbaiki", "yang",
-  "untuk", "dan", "dengan", "ada", "tidak", "stok", "ready", "readykah", "readykah",
-  "cek", "cekkan", "info", "jual", "sparepart", "aksesoris", "hp", "iphone", "samsung",
-  "android", "apple", "xiaomi", "oppo", "vivo", "realme", "infinix",
+/* ── Query API dari pesan customer: jangan buang merek/model/kode pendek seperti BT/BP42. ── */
+const API_INTENT_STOP = new Set([
+  "saya", "aku", "mau", "ingin", "beli", "order", "pesan", "kak", "bang", "min", "gan",
+  "berapa", "harga", "stok", "ready", "tersedia", "cek", "cekkan", "info", "tolong", "dong", "ya",
+  "apakah", "bisa", "boleh", "coba", "maksud", "maaf", "salah", "iya", "ok", "oke", "cod", "lihat", "lihatkan", "kirim", "gambar", "foto", "nya", "yang", "untuk", "dan",
+  "dengan", "ada", "tidak", "merk", "merek", "brand", "produk", "barang", "saja", "dulu", "nih", "sudah", "udah", "saya",
 ]);
+const API_PRODUCT_TYPES = new Set([
+  "battery", "baterai", "batre", "batt", "lcd", "layar", "screen", "charger", "casan", "casing",
+  "case", "tempered", "glass", "kabel", "cable", "adapter", "adaptor", "speaker", "kamera", "camera",
+]);
+const API_SPELLING: Record<string, string> = {
+  battrey: "battery", batrey: "battery", batterai: "battery", batrai: "battery", batre: "battery",
+};
+const API_BRANDS = new Set(["xiaomi", "redmi", "poco", "vivo", "oppo", "samsung", "realme", "infinix", "tecno", "itel", "nokia", "asus", "huawei", "honor", "iphone", "ipad", "macbook", "apple", "bt"]);
 
-function produkKeywords(body: string): string[] {
-  const t = String(body || "").toLowerCase().replace(/[^a-z0-9\s]/g, " ");
-  const words = t.split(/\s+/).filter((w) => w.length >= 3 && !KW_STOP.has(w));
-  return [...new Set(words)].slice(0, 4);
+function produkQueries(texts: string[]): string[] {
+  const out: string[] = [];
+  for (const raw of texts) {
+    const words = String(raw ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter(Boolean)
+      .map((w) => {
+        const simple = w.replace(/(?:nya|kah|kan)$/i, "");
+        return API_SPELLING[simple] ?? simple;
+      })
+      .filter((w) => w.length >= 2 && !API_INTENT_STOP.has(w));
+    if (!words.length) continue;
+    // Abaikan kalimat basa-basi/follow-up ("boleh lihat fotonya?", "maksud saya", "COD bisa?");
+    // hanya cari jika ada tipe produk, merek, atau token model/SKU.
+    if (!words.some((w) => API_PRODUCT_TYPES.has(w) || API_BRANDS.has(w) || /\d/.test(w))) continue;
+    // Buang kata kategori jika ada merek/model/kode agar API menerima pencarian yang cocok:
+    // "baterai Vivo S1 Pro" → "vivo s1 pro"; "battrey Xiaomi merk BT" → "xiaomi bt".
+    const identity = words.filter((w) => !API_PRODUCT_TYPES.has(w));
+    const primary = (identity.length ? identity : words).join(" ").trim();
+    const full = words.join(" ").trim();
+    for (const q of [primary, full]) {
+      if (q && !out.includes(q)) out.push(q);
+      if (out.length >= 2) return out;
+    }
+  }
+  return out;
 }
 
 function dedupe(items: ProdukItem[]): ProdukItem[] {
@@ -164,36 +202,83 @@ function dedupe(items: ProdukItem[]): ProdukItem[] {
   return out;
 }
 
-/** Bangun blok konteks harga gudang untuk prompt Nevra (tanpa link ke customer). */
-export async function buildProdukPriceContext(body: string): Promise<string> {
-  const keywords = produkKeywords(body);
-  if (!keywords.length) return "";
+/** Bangun konteks hanya dari hasil API `/search`; selalu tampilkan stok 0/unknown secara eksplisit. */
+export async function buildProdukPriceContext(body: string, recentBodies: string[] = []): Promise<string> {
+  const queries = produkQueries([body, ...recentBodies]);
+  if (!queries.length) return "";
+  const lastQuery = queries[0];
+  let list: ProdukItem[] = [];
   try {
-    let items: ProdukItem[] = [];
-    let fromCatalog = false;
-    for (const kw of keywords.slice(0, 2)) {
-      items.push(...(await searchProdukCatalog(kw, 15)));
-    }
-    let list = dedupe(items);
-    if (list.length) fromCatalog = true;
-    if (!list.length) {
-      for (const kw of keywords.slice(0, 2)) {
-        items.push(...(await searchProdukMaster(kw, 30)));
-      }
-      list = dedupe(items);
-    }
-    if (!list.length) return "";
-    const lines = list.slice(0, 20).map(
-      (it) =>
-        `- ${it.name} — ${it.formattedPrice}${fromCatalog && it.imageUrl ? " (ada foto)" : ""}${it.stock > 0 ? ` (stok ${it.stock})` : ""}${it.description ? ` | ${it.description.slice(0, 120).replace(/\s+/g, " ")}` : ""}`
-    );
-    return (
-      `KATALOG PRODUK iKARAL (harga jual resmi dari sistem gudang — sebut harga HANYA yang ada di daftar ini, JANGAN mengarang):\n` +
-      lines.join("\n")
-    );
+    list = dedupe((await Promise.all(queries.map((q) => searchProdukCatalog(q, 20)))).flat());
   } catch {
-    return "";
+    list = [];
   }
+  if (!list.length) {
+    return (
+      `KATALOG LIVE produk.ikaral.id: tidak ada hasil terverifikasi untuk pencarian \"${lastQuery}\". ` +
+      `Jangan gunakan data lokal, ingatan, atau pesan lama untuk menyatakan harga/stok. Jika tidak ada hasil, nyatakan belum terverifikasi secara singkat; jangan menjanjikan pengecekan manual. ` +
+      `Minta model/nama yang lebih tepat. Jangan buat ORDER.`
+    );
+  }
+  const lines = list.slice(0, 20).map((it) => {
+    const stockText = !it.stockKnown
+      ? "STOK TIDAK TERBACA — jangan nyatakan ready"
+      : it.stock > 0
+        ? `STOK TERSEDIA ${it.stock}`
+        : "STOK 0 — KOSONG";
+    return `- ${it.name} — ${it.formattedPrice} — ${stockText}${it.imageUrl ? " — foto API tersedia" : " — foto tidak tersedia"}${it.description ? ` | ${it.description.slice(0, 120).replace(/\s+/g, " ")}` : ""}`;
+  });
+  return (
+    `KATALOG LIVE resmi dari API produk.ikaral.id (satu-satunya sumber nama, foto, stok, dan harga jual). ` +
+    `Gunakan hanya nilai berikut. Stok 0 = jangan sebut ready, jangan buat ORDER; tawarkan hanya alternatif yang stoknya >0. ` +
+    `JANGAN menunda respons dengan janji pengecekan manual; jawab dari hasil live dengan singkat:\n` +
+    lines.join("\n")
+  );
+}
+
+function matchProdukName(query: string, items: ProdukItem[]): ProdukItem | null {
+  const norm = (s: string) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().replace(/\s+/g, " ");
+  const q = norm(query);
+  if (!q) return null;
+  const exact = items.find((it) => norm(it.name) === q);
+  if (exact) return exact;
+  const ignored = new Set(["battery", "baterai", "battrey", "batre", "batt", "part", "parts", "accessories", "accessory"]);
+  const tokens = (s: string) => norm(s).split(" ").filter((w) => w.length >= 2 && !ignored.has(w));
+  const qt = [...new Set(tokens(q))];
+  if (!qt.length) return null;
+  const ranked = items.map((it) => {
+    const itemTokens = new Set(tokens(it.name));
+    const matched = qt.filter((w) => itemTokens.has(w) || [...itemTokens].some((v) => v.startsWith(w) || w.startsWith(v))).length;
+    return { it, score: matched / qt.length };
+  }).sort((a, b) => b.score - a.score);
+  const top = ranked[0];
+  const second = ranked[1];
+  if (!top || top.score < 0.75) return null;
+  if (second && second.score >= top.score - 0.05 && norm(second.it.name) !== norm(top.it.name)) return null;
+  return top.it;
+}
+
+function produkOrderQueries(name: string): string[] {
+  const text = String(name ?? "").toLowerCase().replace(/[^a-z0-9\s-]/g, " ").replace(/\s+/g, " ").trim();
+  const words = text.split(" ").filter(Boolean);
+  const brands = new Set(["xiaomi", "redmi", "poco", "vivo", "oppo", "samsung", "realme", "infinix", "tecno", "itel", "nokia", "asus", "huawei", "honor"]);
+  const queries: string[] = [];
+  const bi = words.findIndex((w) => brands.has(w));
+  if (bi >= 0) {
+    const next = words.slice(bi + 1).filter((w) => !["battery", "baterai", "battrey", "batre", "bt-accessories", "ori", "premium", "syx"].includes(w));
+    if (next.length) queries.push([words[bi], ...next.slice(0, 2)].join(" "));
+  }
+  const codes = words.filter((w) => /^[a-z]{1,6}[a-z0-9-]*\d[a-z0-9-]*$/i.test(w) && w.length >= 2);
+  for (const code of codes.slice(0, 1)) if (!queries.includes(code)) queries.push(code);
+  for (const q of produkQueries([name])) if (!queries.includes(q)) queries.push(q);
+  return [...new Set(queries)].slice(0, 2);
+}
+
+/** Validasi order ulang terhadap API fresh; katalog lokal hanya dipakai untuk productId internal kasir. */
+export async function resolveProdukForOrder(name: string): Promise<ProdukItem | null> {
+  const queries = produkOrderQueries(name);
+  const sets = await Promise.all(queries.map((q) => searchProdukCatalog(q, 30, true)));
+  return matchProdukName(name, dedupe(sets.flat()));
 }
 
 /* ── Foto produk (direktif GAMBAR:) ── */

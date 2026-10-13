@@ -20,7 +20,7 @@ import { monitorEvent } from "./monitor";
 import { emitRiskEvents, scanRiskSignals } from "./detect-risk";
 import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
-import { buildProdukPriceContext, lookupProdukImage, fetchProdukImageBase64 } from "./produk-pricelist";
+import { buildProdukPriceContext, resolveProdukForOrder, lookupProdukImage, fetchProdukImageBase64 } from "./produk-pricelist";
 import { checkServiceArea, nearestStore, distanceLabel } from "./nevra-cod/geo";
 import { estimateOngkir } from "./nevra-cod/ongkir";
 import { buildOjolMessage } from "./nevra-cod/ojol";
@@ -1219,7 +1219,7 @@ async function handleCodMessage(
     .prepare(`SELECT * FROM pending_orders WHERE customer_id = ? ORDER BY created_at DESC LIMIT 1`)
     .get(customerId) as Record<string, unknown> | undefined;
   if (pending) {
-    const res = tryCreateOrderFromAi(
+    const res = await tryCreateOrderFromAi(
       db,
       customerId,
       String(pending.product_name ?? ""),
@@ -1751,12 +1751,17 @@ async function maybeAutoReply(
         if (svcCtx) extraContext += "\n\n" + svcCtx;
       } catch { /* harga service opsional */ }
     }
-    // 04 Okt 2026 (perintah Kapten): Nevra (price_source='produk') ambil HARGA JUAL
-    // dari gudang produk.ikaral.id — katalog (ada foto) → fallback master data.
-    // TIDAK termasuk harga service Apple/iPhone; hanya sparepart & aksesoris.
+    // Nevra: nama, foto, stok, dan harga jual hanya dari API live produk.ikaral.id;
+    // follow-up katalog menggunakan pesan pelanggan terakhir agar permintaan gambar/stok singkat tetap dikenali.
     if (String(agent.price_source) === "produk") {
       try {
-        const produkCtx = await buildProdukPriceContext(body);
+        // Follow-up seperti "stoknya?"/"boleh lihat gambar?" harus tetap merujuk
+        // produk yang baru dibahas, bukan mengarang atau bertanya cek admin lagi.
+        const recentCustomerBodies = historyRows
+          .filter((r) => r.direction === "in")
+          .slice(0, 5)
+          .map((r) => String(r.body ?? ""));
+        const produkCtx = await buildProdukPriceContext(body, recentCustomerBodies);
         if (produkCtx) extraContext += "\n\n" + produkCtx;
       } catch { /* harga produk opsional */ }
     }
@@ -2132,7 +2137,7 @@ async function maybeAutoReply(
           );
         } catch { /* opsional */ }
       } else {
-        const res = tryCreateOrderFromAi(
+        const res = await tryCreateOrderFromAi(
           db,
           customerId,
           orderDirective.name,
@@ -2610,7 +2615,7 @@ function findProduct(
 
 /** Buat order dari direktif AI → kembalikan teks konfirmasi + id order.
  *  9 Okt 2026: agentId dicatat (agent yang kerja) + deal masuk memory harga. */
-function tryCreateOrderFromAi(
+async function tryCreateOrderFromAi(
   db: ReturnType<typeof getDb>,
   customerId: string,
   name: string,
@@ -2618,17 +2623,68 @@ function tryCreateOrderFromAi(
   deviceId = "",
   scope?: AgentProductScope,
   agentId = ""
-): { msg: string; orderId: string | null } {
-  const p = findProduct(db, name, scope);
-  if (!p) {
-    return { msg: `Maaf, produk "${name}" tidak ditemukan di katalog. Admin akan bantu. Ketik "admin" untuk lanjut dengan manusia.`, orderId: null };
+): Promise<{ msg: string; orderId: string | null }> {
+  const agentRow = agentId
+    ? db.prepare(`SELECT price_source FROM ai_agents WHERE id = ? AND active = 1`).get(agentId) as { price_source?: string } | undefined
+    : undefined;
+  const useProdukApi = String(agentRow?.price_source ?? "") === "produk";
+  let p: Record<string, unknown> | undefined;
+  let productName = name;
+  let price = 0;
+  let stock = 0;
+
+  if (useProdukApi) {
+    // Order harus divalidasi ulang dengan stok/harga LIVE dari API, bukan snapshot lokal.
+    const live = await resolveProdukForOrder(name);
+    if (!live) {
+      return {
+        msg: `Maaf kak, nama/model itu belum ditemukan di katalog live iKaral. Sebutkan tipe/model yang tepat atau pilih barang yang tercantum di katalog ya kak 🙏`,
+        orderId: null,
+      };
+    }
+    if (!live.stockKnown) {
+      return {
+        msg: `Maaf kak, status stok ${live.name} belum terverifikasi di katalog live, jadi order belum bisa dibuat. Kakak bisa pilih item lain yang stoknya tercatat ya 🙏`,
+        orderId: null,
+      };
+    }
+    if (live.stock <= 0) {
+      return {
+        msg: `Maaf kak, stok live ${live.name} saat ini 0 (kosong), jadi belum bisa dibuat order. Saya bisa bantu pilih alternatif yang stoknya tersedia di katalog ya 🙏`,
+        orderId: null,
+      };
+    }
+    p = findProduct(db, live.name, scope) || findProduct(db, name, scope);
+    if (!p) {
+      return {
+        msg: `Maaf kak, ${live.name} tercatat di katalog live tetapi belum terhubung ke sistem order/kasir, jadi order otomatis belum dapat dibuat. Pilih item lain yang tersedia di katalog ya kak 🙏`,
+        orderId: null,
+      };
+    }
+    productName = live.name;
+    price = live.price;
+    stock = live.stock;
+  } else {
+    p = findProduct(db, name, scope);
+    if (!p) {
+      return { msg: `Maaf, produk "${name}" tidak ditemukan di katalog.`, orderId: null };
+    }
+    productName = String(p.name ?? name);
+    price = Number(p.price ?? 0);
+    stock = Number(p.stock ?? 0);
+    if (stock <= 0) {
+      return { msg: `${productName} sedang kosong.`, orderId: null };
+    }
   }
-  const price = Number(p.price ?? 0);
-  const stock = Number(p.stock ?? 0);
-  if (stock <= 0) {
-    return { msg: `${p.name} sedang kosong. Admin akan bantu carikan solusi — ketik "admin".`, orderId: null };
+
+  const requestedQty = Math.max(1, Math.min(99, Number(qty) || 1));
+  if (useProdukApi && requestedQty > stock) {
+    return {
+      msg: `Maaf kak, stok live ${productName} tinggal ${stock}, sedangkan kakak meminta ${requestedQty}. Saya belum membuat order; mau lanjut sebanyak ${stock} pcs? 🙏`,
+      orderId: null,
+    };
   }
-  const effQty = Math.min(qty, stock);
+  const effQty = useProdukApi ? requestedQty : Math.min(requestedQty, stock);
   const subtotal = price * effQty;
   // 11 Okt 2026 (Kapten): ongkir = estimasi tier dari jarak lokasi customer
   // (konsisten dgn nevra-cod); fallback flat Rp12.000 bila lokasi belum ada.
@@ -2668,7 +2724,7 @@ function tryCreateOrderFromAi(
     id,
     code,
     customerId,
-    JSON.stringify([{ productId: String(p.id), productName: String(p.name), price, qty: effQty }]),
+    JSON.stringify([{ productId: String(p.id), productName, price, qty: effQty }]),
     subtotal,
     shipping,
     total,
@@ -2698,7 +2754,7 @@ function tryCreateOrderFromAi(
     ).run(
       `cdl_${Math.random().toString(36).slice(2, 10)}`,
       customerId,
-      String(p.name),
+      productName,
       price,
       price,
       effQty,
@@ -2721,8 +2777,8 @@ function tryCreateOrderFromAi(
     monitorEvent(
       "order_created",
       `🛒 ORDER BARU ${code}`,
-      `Rp${total.toLocaleString("id-ID")} · ${String(p.name)} x${effQty} · ${String(cust?.name ?? "")}`,
-      { code, total, product: String(p.name), qty: effQty, customerId, deviceId }
+      `Rp${total.toLocaleString("id-ID")} · ${productName} x${effQty} · ${String(cust?.name ?? "")}`,
+      { code, total, product: productName, qty: effQty, customerId, deviceId }
     );
   } catch { /* ignore */ }
   // Bot Telegram: order besar dari AI (≥ Rp 500rb) — layak perhatian CS.
@@ -2734,8 +2790,8 @@ function tryCreateOrderFromAi(
       monitorEvent(
         "order_big",
         `💰 Order Besar ${code}`,
-        `Rp${total.toLocaleString("id-ID")} · ${String(p.name)} x${effQty} · ${String(cust?.name ?? "")}`,
-        { code, total, product: String(p.name), qty: effQty, customerId }
+        `Rp${total.toLocaleString("id-ID")} · ${productName} x${effQty} · ${String(cust?.name ?? "")}`,
+        { code, total, product: productName, qty: effQty, customerId }
       );
     }
   } catch { /* ignore */ }
@@ -2753,7 +2809,7 @@ function tryCreateOrderFromAi(
   let msg = (
     `✅ Pesanan kakak sudah saya catat (COD):\n` +
     `Kode: ${code}\n` +
-    `${p.name} x${effQty}\n` +
+    `${productName} x${effQty}\n` +
     `Total: Rp${total.toLocaleString("id-ID")}\n\n` +
     `💰 Pembayaran COD: kurir ojol bayar ke toko saat ambil barang, kakak bayar ke kurir saat terima — tidak perlu transfer dulu 😊\n` +
     `📍 Kupon pesanan + pilihan OJOL saya kirim setelah ini ya kak.`
@@ -2847,12 +2903,12 @@ export function buildAgentSystemPrompt(
   if (canOrder) {
     parts.push(
       `Customer saat ini: ${customerName}. Aturan bisnis (SALES — hanya utk agent penjualan):
-ATURAN HARGA: sebut harga/stok HANYA yang ada di daftar katalog di atas. Kalau produk yang ditanya TIDAK ada di katalog, katakan jujur belum ada & tawarkan bantuan cari alternatif — JANGAN PERNAH kasih estimasi/mengira-ngira harga.
+SUMBER DATA PRODUK (WAJIB): nama barang, foto, stok, dan harga jual hanya dari KATALOG LIVE API produk.ikaral.id yang disertakan di konteks. Abaikan master data lokal, memory harga, dan chat lama untuk stok/harga saat ini. Jika stok 0, katakan kosong secara langsung dan JANGAN tulis ORDER; tawarkan hanya alternatif API yang stoknya >0. Jangan mengklaim stok menipis/ready tanpa angka live. JANGAN menunda respons dengan janji pengecekan stok manual atau menahan percakapan. Jika API tidak menemukan hasil, katakan singkat barang belum ditemukan di katalog live; minta tipe/model lengkap atau tawarkan alternatif yang API-nya konfirmasi tersedia. Jika API gagal/tidak memberi field stok, jangan tebak dan jangan buat ORDER.
 PEMBAYARAN: toko ini pakai COD — pelanggan bayar saat barang diterima dari kurir ojol. JANGAN PERNAH minta transfer/bayar di muka.
-SALES (23 Agu 2026): setelah menjawab, tawarkan 1–2 produk terkait/aksesori secara natural (mis. tanya LCD → tawarkan tempered glass / jasa pasang; tanya baterai → tawarkan charging port). Kalau ada beberapa varian produk yang sama, tawarkan varian termurah dulu, lalu sebutkan varian premium di akhir. Kalau pelanggan ragu, bantu arahkan ke keputusan (tanya budget/kebutuhan) tanpa memaksa.
-${dataAccess.product_media ? "GAMBAR PRODUK: jika customer meminta foto dan produk ada di katalog, tulis GAMBAR: <nama produk> pada baris tersendiri. Sistem mengirim foto otomatis." : "FOTO PRODUK: scope foto nonaktif. Jangan meminta atau menjanjikan pengiriman foto produk."}
+PENAWARAN: alternatif/aksesori hanya boleh ditawarkan jika nama, harga, dan stoknya muncul di KATALOG LIVE API serta stok >0. Jangan membuat produk, harga, stok, promo, atau klaim popularitas sendiri; jangan menawarkan jasa/service lewat agent sales.
+${dataAccess.product_media ? "GAMBAR PRODUK: foto hanya dari imageUrl/thumbnailUrl KATALOG LIVE API produk.ikaral.id. Jika customer meminta foto dan item di API tersedia (stok >0) serta fotonya ada, tulis GAMBAR: <nama produk persis dari API> pada baris tersendiri. Sistem mengirim foto otomatis. Jangan memakai foto lokal." : "FOTO PRODUK: scope foto nonaktif. Jangan meminta atau menjanjikan pengiriman foto produk."}
 ALAMAT (23 Agu 2026): baris ALAMAT: <alamat lengkap> HANYA untuk alamat PENGIRIMAN MILIK PELANGGAN (jalan/kelurahan/kecamatan/kota tujuan kirim). JANGAN PERNAH menulis alamat toko/penjemputan (Jl. H. Hayun, Sam Ratulangi, Tadulako, Upnormal Café) sebagai ALAMAT: — alamat toko cukup ditulis sebagai teks biasa. Saat membuat order, WAJIB minta alamat lengkap pelanggan kalau belum ada.
-Jika pelanggan jelas ingin MEMBELI dan produk + jumlah sudah jelas/terkonfirmasi, akhiri balasanmu dengan baris tersendiri: ORDER: <nama produk persis dari katalog>|<jumlah>. Contoh: ORDER: LCD Samsung A05s|1. Jangan tulis baris ORDER kalau produk/jumlah belum jelas.`
+Jika pelanggan jelas ingin MEMBELI, nama produk persis ada di KATALOG LIVE API dengan stok >0, dan jumlah sudah jelas/terkonfirmasi, akhiri balasan dengan baris tersendiri: ORDER: <nama produk persis dari API>|<jumlah>. Jangan tulis ORDER jika stok 0/tidak terbaca, produk tidak ditemukan, atau jumlah belum jelas; jangan membuat order berdasarkan katalog lokal atau chat lama.`
   );
   } else {
     // 30 Agu 2026: agent CS (tanpa aksi buat_order) TIDAK boleh dapat blok
