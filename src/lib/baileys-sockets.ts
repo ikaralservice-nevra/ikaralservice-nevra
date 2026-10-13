@@ -1062,33 +1062,35 @@ async function sendComplaintForm(
   }
 }
 
-/** Gambar (foto nota) terakhir dari pelanggan dalam 72 jam — syarat form komplain. */
-function latestInboundImage(
+/** Gambar (foto nota) terbaru dari pelanggan dalam 72 jam — maks 3 kandidat (syarat form komplain). */
+function recentInboundImages(
   db: ReturnType<typeof getDb>,
   convoId: string
-): { mediaPath: string; mime: string } | null {
+): { mediaPath: string; mime: string }[] {
   const rows = db
     .prepare(
       `SELECT media_path, media_mime, created_at FROM messages
        WHERE conversation_id = ? AND direction = 'in' AND kind = 'image'
-       ORDER BY created_at DESC LIMIT 6`
+       ORDER BY created_at DESC LIMIT 10`
     )
     .all(convoId) as { media_path?: string; media_mime?: string; created_at?: string }[];
   const cutoff = Date.now() - 72 * 3600 * 1000;
+  const out: { mediaPath: string; mime: string }[] = [];
   for (const r of rows) {
     const ts = new Date(String(r.created_at ?? "")).getTime();
     if (Number.isFinite(ts) && ts < cutoff) continue;
     const p = String(r.media_path ?? "").trim();
     if (!p) continue;
-    return { mediaPath: p, mime: String(r.media_mime || "image/jpeg") };
+    out.push({ mediaPath: p, mime: String(r.media_mime || "image/jpeg") });
+    if (out.length >= 3) break;
   }
-  return null;
+  return out;
 }
 
-/** Cek nota + garansi pada foto nota (OCR Tesseract lokal; fallback vision agent). */
+/** Cek nota + garansi pada foto pelanggan (beberapa kandidat: OCR Tesseract → fallback vision agent). */
 async function notaGaransiCheck(
   agent: Record<string, unknown>,
-  nota: { mediaPath: string; mime: string }
+  notas: { mediaPath: string; mime: string }[]
 ): Promise<boolean> {
   const check = (t: string) => {
     const s = String(t || "").toLowerCase();
@@ -1096,30 +1098,31 @@ async function notaGaransiCheck(
     const hasGaransi = /(garansi|bergaransi|warranty|gw\s?\d)/.test(s);
     return isNota && hasGaransi;
   };
-  try {
-    const buf = await readMessageMedia(nota.mediaPath);
-    let text = "";
+  for (const nota of notas) {
     try {
-      text = await extractOcrText(buf, "ind+eng");
-    } catch { /* lanjut ke fallback */ }
-    if (check(text)) return true;
-    const provider = String(agent.provider ?? "deepseek") as AiProviderId;
-    const model = String(agent.model ?? "").trim() || providerModels(provider)[0];
-    const res = await callVision(
-      provider,
-      model,
-      "Kamu membaca foto nota servis pelanggan iKaral.",
-      "Jawab HANYA format: NOTA=YA/TIDAK; GARANSI=YA/TIDAK. NOTA=YA jika gambar adalah nota/struk servis. " +
-        "GARANSI=YA jika pada nota TERTULIS keterangan garansi (mis. \"garansi 30 hari\", \"bergaransi\", \"warranty\").",
-      [{ data: buf.toString("base64"), mediaType: nota.mime || "image/jpeg" }],
-      120,
-      0
-    );
-    const up = String(res || "").toUpperCase();
-    return /NOTA\s*=\s*YA/.test(up) && /GARANSI\s*=\s*YA/.test(up);
-  } catch {
-    return false;
+      const buf = await readMessageMedia(nota.mediaPath);
+      let text = "";
+      try {
+        text = await extractOcrText(buf, "ind+eng");
+      } catch { /* lanjut ke fallback */ }
+      if (check(text)) return true;
+      const provider = String(agent.provider ?? "deepseek") as AiProviderId;
+      const model = String(agent.model ?? "").trim() || providerModels(provider)[0];
+      const res = await callVision(
+        provider,
+        model,
+        "Kamu membaca foto nota servis pelanggan iKaral.",
+        "Jawab HANYA format: NOTA=YA/TIDAK; GARANSI=YA/TIDAK. NOTA=YA jika gambar adalah nota/struk servis. " +
+          "GARANSI=YA jika pada nota TERTULIS keterangan garansi (mis. \"garansi 30 hari\", \"bergaransi\", \"warranty\").",
+        [{ data: buf.toString("base64"), mediaType: nota.mime || "image/jpeg" }],
+        120,
+        0
+      );
+      const up = String(res || "").toUpperCase();
+      if (/NOTA\s*=\s*YA/.test(up) && /GARANSI\s*=\s*YA/.test(up)) return true;
+    } catch { /* coba kandidat berikutnya */ }
   }
+  return false;
 }
 
 /** NEVRA COD — intercept pesan lokasi & permintaan struk (khusus agent sales). */
@@ -1431,8 +1434,8 @@ async function maybeAutoReply(
             angryRecent = rRisk.angry_customer || rRisk.rude_words || rRisk.disappointed;
           } catch { /* aman */ }
           if (angryRecent) {
-            const fNota2 = latestInboundImage(db, convoId);
-            if (fNota2 && (await notaGaransiCheck(agent, fNota2))) {
+            const fNotas2 = recentInboundImages(db, convoId);
+            if (fNotas2.length && (await notaGaransiCheck(agent, fNotas2))) {
               const sentForm2 = await sendComplaintForm(
                 db, deviceId, fromJid, convoId, String(agent.name ?? "AI"), String(agent.id ?? "")
               );
@@ -1511,8 +1514,8 @@ async function maybeAutoReply(
             const fRisk = scanRiskSignals(body);
             const veryAngry = fRisk.angry_customer || fRisk.rude_words || fRisk.disappointed;
             if (veryAngry) {
-              const fNota = latestInboundImage(db, convoId);
-              if (fNota && (await notaGaransiCheck(agent, fNota))) {
+              const fNotas = recentInboundImages(db, convoId);
+              if (fNotas.length && (await notaGaransiCheck(agent, fNotas))) {
                 sFormSent = await sendComplaintForm(
                   db, deviceId, fromJid, convoId, String(agent.name ?? "AI"), String(agent.id ?? "")
                 );
