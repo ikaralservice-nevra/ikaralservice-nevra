@@ -246,23 +246,23 @@ export async function buildProdukPriceContext(body: string, recentBodies: string
   }
   if (!list.length) {
     return (
-      `KATALOG LIVE produk.ikaral.id: tidak ada hasil terverifikasi untuk pencarian \"${lastQuery}\". ` +
-      `Jangan gunakan data lokal, ingatan, atau pesan lama untuk menyatakan harga/stok. Jika tidak ada hasil, nyatakan belum terverifikasi secara singkat; jangan menjanjikan pengecekan manual. ` +
+      `DATA STOK INTERNAL (istilah ini hanya untukmu — JANGAN pernah diucapkan ke pelanggan): tidak ada hasil untuk pencarian \"${lastQuery}\". ` +
+      `Jangan gunakan data lokal, ingatan, atau pesan lama untuk menyatakan harga/stok. Sampaikan ke pelanggan dengan bahasa toko biasa (contoh: "untuk tipe itu belum ada stoknya kak 🙏") — jangan menyebut kata "katalog", "sistem", atau "verifikasi". ` +
       `Minta model/nama yang lebih tepat. Jangan buat ORDER.`
     );
   }
   const lines = list.slice(0, 20).map((it) => {
     const stockText = !it.stockKnown
-      ? "STOK TIDAK TERBACA — jangan nyatakan ready"
+      ? "stok tidak terbaca — jangan nyatakan ready"
       : it.stock > 0
-        ? `STOK TERSEDIA ${it.stock}`
-        : "STOK 0 — KOSONG";
-    return `- ${it.name} — ${it.formattedPrice} — ${stockText}${it.imageUrl ? " — foto API tersedia" : " — foto tidak tersedia"}${it.description ? ` | ${it.description.slice(0, 120).replace(/\s+/g, " ")}` : ""}`;
+        ? `stok ${it.stock} pcs (ready)`
+        : "stok 0 (kosong)";
+    return `- ${it.name} — ${it.formattedPrice} — ${stockText}${it.imageUrl ? " — foto siap dikirim (tawarkan ke customer bila relevan)" : " — tanpa foto"}${it.description ? ` | ${it.description.slice(0, 120).replace(/\s+/g, " ")}` : ""}`;
   });
   return (
-    `KATALOG LIVE resmi dari API produk.ikaral.id (satu-satunya sumber nama, foto, stok, dan harga jual). ` +
-    `Gunakan hanya nilai berikut. Stok 0 = jangan sebut ready, jangan buat ORDER; tawarkan hanya alternatif yang stoknya >0. ` +
-    `JANGAN menunda respons dengan janji pengecekan manual; jawab dari hasil live dengan singkat:\n` +
+    `DATA STOK INTERNAL (satu-satunya sumber nama, foto, stok, dan harga jual — istilah ini JANGAN diucapkan ke pelanggan). ` +
+    `Gunakan hanya nilai berikut. Stok 0 = jangan sebut ready, jangan buat ORDER; tawarkan hanya alternatif yang stoknya >0 (bilang natural: "lagi kosong kak"). ` +
+    `JANGAN menunda respons dengan janji pengecekan manual; jawab singkat dengan bahasa toko santai:\n` +
     lines.join("\n")
   );
 }

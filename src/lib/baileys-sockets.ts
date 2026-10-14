@@ -1970,7 +1970,7 @@ async function maybeAutoReply(
     }
     if (isImage && !reply) {
       reply =
-        "Maaf kak, foto kamu belum bisa saya lihat di sistem 🙏 Bisa tolong ketikkan keterangannya (mis. jenis kerusakan atau nama produk) supaya saya bantu?";
+        "Maaf kak, fotonya belum bisa saya buka 🙏 Boleh ketikkan keterangannya (mis. jenis kerusakan atau nama produk) biar saya bantu?";
     }
     const rawText = reply ? String(reply).trim() : "";
     let { cleanText, orderDirective, addressDirective, imageDirectives, negoDirective } = extractOrderDirective(rawText);
@@ -2094,7 +2094,7 @@ async function maybeAutoReply(
         }
         if (!prod) continue;
         if (!prod.image) {
-          const noImg = `Maaf kak, untuk foto ${String(prod.name)} saat ini belum tersedia di sistem kami 🙏 Info lengkapnya bisa saya jelaskan lewat chat ya.`;
+          const noImg = `Maaf kak, fotonya belum ada untuk ${String(prod.name)} 🙏 Info lengkapnya bisa saya jelaskan lewat chat ya.`;
           const sentN = await sendTextMessage(deviceId, fromJid, noImg);
           if (sentN) {
             persistOutMessage(db, convoId, noImg, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
@@ -2660,26 +2660,26 @@ async function tryCreateOrderFromAi(
     const live = await resolveProdukForOrder(name);
     if (!live) {
       return {
-        msg: `Maaf kak, nama/model itu belum ditemukan di katalog live iKaral. Sebutkan tipe/model yang tepat atau pilih barang yang tercantum di katalog ya kak 🙏`,
+        msg: `Maaf kak, untuk tipe/model itu belum ada di list kami 🙏 Boleh sebutkan tipe/model yang lebih lengkap? Siapa tahu saya bisa carikan alternatifnya.`,
         orderId: null,
       };
     }
     if (!live.stockKnown) {
       return {
-        msg: `Maaf kak, status stok ${live.name} belum terverifikasi di katalog live, jadi order belum bisa dibuat. Kakak bisa pilih item lain yang stoknya tercatat ya 🙏`,
+        msg: `Maaf kak, stok ${live.name} belum bisa saya pastikan barusan, jadi belum bisa saya buatkan pesanannya 🙏 Boleh pilih item lain yang stoknya jelas ya kak.`,
         orderId: null,
       };
     }
     if (live.stock <= 0) {
       return {
-        msg: `Maaf kak, stok live ${live.name} saat ini 0 (kosong), jadi belum bisa dibuat order. Saya bisa bantu pilih alternatif yang stoknya tersedia di katalog ya 🙏`,
+        msg: `Maaf kak, stok ${live.name} lagi kosong 🙏 Kalau mau, saya bantu carikan alternatif yang ready ya kak.`,
         orderId: null,
       };
     }
     p = findProduct(db, live.name, scope) || findProduct(db, name, scope);
     if (!p) {
       return {
-        msg: `Maaf kak, ${live.name} tercatat di katalog live tetapi belum terhubung ke sistem order/kasir, jadi order otomatis belum dapat dibuat. Pilih item lain yang tersedia di katalog ya kak 🙏`,
+        msg: `Maaf kak, untuk item ini pesanannya belum bisa saya proses dari sini 🙏 Boleh pilih item lain yang tersedia ya kak.`,
         orderId: null,
       };
     }
@@ -2689,7 +2689,7 @@ async function tryCreateOrderFromAi(
   } else {
     p = findProduct(db, name, scope);
     if (!p) {
-      return { msg: `Maaf, produk "${name}" tidak ditemukan di katalog.`, orderId: null };
+      return { msg: `Maaf kak, produk itu belum ada di list kami 🙏`, orderId: null };
     }
     productName = String(p.name ?? name);
     price = Number(p.price ?? 0);
@@ -2702,7 +2702,7 @@ async function tryCreateOrderFromAi(
   const requestedQty = Math.max(1, Math.min(99, Number(qty) || 1));
   if (useProdukApi && requestedQty > stock) {
     return {
-      msg: `Maaf kak, stok live ${productName} tinggal ${stock}, sedangkan kakak meminta ${requestedQty}. Saya belum membuat order; mau lanjut sebanyak ${stock} pcs? 🙏`,
+      msg: `Maaf kak, stok ${productName} tinggal ${stock} pcs, sementara kakak minta ${requestedQty}. Mau lanjut ${stock} pcs dulu? 🙏`,
       orderId: null,
     };
   }
@@ -2914,6 +2914,9 @@ export function buildAgentSystemPrompt(
 - JANGAN pakai kalimat template yang sama di setiap balasan (hindari pola \"Halo X! 😊 Ada lagi yang bisa dibantu...\" yang diulang-ulang). Variasikan cara buka dan tutup kalimat.
 - Sapa nama pelanggan sewajarnya — kadang pakai, kadang tidak, seperti orang asli. Kalau tidak tahu nama, cukup \"kak\".
 - Emoji secukupnya (1-2), jangan ditumpuk.
+- ISTILAH INTERNAL (WAJIB — 14 Okt 2026): JANGAN pernah menyebut istilah teknis ke pelanggan — "katalog", "katalog live", "API", "sistem", "database", "verifikasi/terverifikasi", "stok live", "sistem order". Bicara seperti staf toko: "ready", "masih ada", "lagi kosong", "saya cek ya kak", "belum ada stoknya kak".
+- FORMAT WA (WAJIB — 14 Okt 2026): JANGAN pakai **dua bintang** untuk bold (tidak dirender WhatsApp) — kalau perlu, pakai *satu bintang* seperlunya; hindari tanda "—" panjang di chat.
+- SALES AKTIF (WAJIB — 14 Okt 2026): setelah sebut barang & harga, TAWARKAN foto ("mau saya kirimkan fotonya kak?") dan tawarkan bantuan proses ("kalau kakak mau, saya bantu sampai jadi pesanannya ya kak — COD, bayar pas barangnya sampai 😊"). Saat customer setuju, lanjut minta share lokasi dengan natural.
 - Kalau di luar jam operasional toko (di luar 09.00-21.00 WITA): bilang dengan natural bahwa toko sudah tutup, besok pagi bisa dibantu/dikirimkan, tetap ramah dan tawarkan bantuan esok hari. Jangan cuma \"tim kami akan balas besok\".
 - Kalau pelanggan ngobrol santai/bercanda, ikuti alurnya — jangan tiba-tiba kaku.
 - NAMA (WAJIB — 29 Agu 2026): SELALU sebut nama pelanggan di sapaan/balasan (mis. "halo kak [nama]..."). Kalau nama tidak diketahui (tampil sebagai "Kontak 08xx" atau kosong), tanyakan nama dengan sopan di balasan pertama.
@@ -2925,12 +2928,12 @@ export function buildAgentSystemPrompt(
   if (canOrder) {
     parts.push(
       `Customer saat ini: ${customerName}. Aturan bisnis (SALES — hanya utk agent penjualan):
-SUMBER DATA PRODUK (WAJIB): nama barang, foto, stok, dan harga jual hanya dari KATALOG LIVE API produk.ikaral.id yang disertakan di konteks. Abaikan master data lokal, memory harga, dan chat lama untuk stok/harga saat ini. Jika stok 0, katakan kosong secara langsung dan JANGAN tulis ORDER; tawarkan hanya alternatif API yang stoknya >0. Jangan mengklaim stok menipis/ready tanpa angka live. JANGAN menunda respons dengan janji pengecekan stok manual atau menahan percakapan. Jika API tidak menemukan hasil, katakan singkat barang belum ditemukan di katalog live; minta tipe/model lengkap atau tawarkan alternatif yang API-nya konfirmasi tersedia. Jika API gagal/tidak memberi field stok, jangan tebak dan jangan buat ORDER.
+SUMBER DATA PRODUK (WAJIB): nama barang, foto, stok, dan harga jual hanya dari DATA STOK INTERNAL yang disertakan di konteks (istilah internal — JANGAN diucapkan ke pelanggan). Abaikan master data lokal, memory harga, dan chat lama untuk stok/harga saat ini. Jika stok 0, bilang natural ("lagi kosong kak 🙏") dan JANGAN tulis ORDER; tawarkan hanya alternatif yang stoknya >0. Jangan mengklaim stok menipis/ready tanpa angka. JANGAN menunda respons dengan janji pengecekan stok manual atau menahan percakapan. Jika tidak ada hasil, sampaikan singkat & natural ("untuk tipe itu belum ada stoknya kak 🙏"); minta tipe/model lengkap atau tawarkan alternatif yang tersedia. Jika stok tidak jelas, jangan tebak dan jangan buat ORDER.
 PEMBAYARAN: toko ini pakai COD — pelanggan bayar saat barang diterima dari kurir ojol. JANGAN PERNAH minta transfer/bayar di muka.
-PENAWARAN: alternatif/aksesori hanya boleh ditawarkan jika nama, harga, dan stoknya muncul di KATALOG LIVE API serta stok >0. Jangan membuat produk, harga, stok, promo, atau klaim popularitas sendiri; jangan menawarkan jasa/service lewat agent sales.
-${dataAccess.product_media ? "GAMBAR PRODUK: foto hanya dari imageUrl/thumbnailUrl KATALOG LIVE API produk.ikaral.id. Jika customer meminta gambar dan imageUrl tersedia, tulis GAMBAR: <nama produk persis dari API> pada baris tersendiri walau stok 0; jika stok 0, jelaskan foto hanya sebagai referensi dan barang sedang kosong. Sistem mengirim foto API otomatis. Jangan memakai foto lokal." : "FOTO PRODUK: scope foto nonaktif. Jangan meminta atau menjanjikan pengiriman foto produk."}
+PENAWARAN: alternatif/aksesori hanya boleh ditawarkan jika nama, harga, dan stoknya muncul di data stok internal serta stok >0. Jangan membuat produk, harga, stok, promo, atau klaim popularitas sendiri; jangan menawarkan jasa/service lewat agent sales.
+${dataAccess.product_media ? "GAMBAR PRODUK: foto hanya dari data stok internal. TAWARKAN foto secara natural saat membahas barang ('mau saya kirimkan fotonya kak?'); jika customer minta/setuju dan fotonya tersedia, tulis GAMBAR: <nama produk persis dari data> pada baris tersendiri walau stok 0; jika stok 0, jelaskan foto hanya sebagai referensi dan barang sedang kosong. Sistem mengirim fotonya otomatis. Jangan memakai foto lokal. Jangan menyebut istilah teknis (API/katalog/sistem) ke pelanggan." : "FOTO PRODUK: scope foto nonaktif. Jangan meminta atau menjanjikan pengiriman foto produk."}
 ALAMAT (23 Agu 2026): baris ALAMAT: <alamat lengkap> HANYA untuk alamat PENGIRIMAN MILIK PELANGGAN (jalan/kelurahan/kecamatan/kota tujuan kirim). JANGAN PERNAH menulis alamat toko/penjemputan (Jl. H. Hayun, Sam Ratulangi, Tadulako, Upnormal Café) sebagai ALAMAT: — alamat toko cukup ditulis sebagai teks biasa. Saat membuat order, WAJIB minta alamat lengkap pelanggan kalau belum ada.
-Jika pelanggan jelas ingin MEMBELI, nama produk persis ada di KATALOG LIVE API dengan stok >0, dan jumlah sudah jelas/terkonfirmasi, akhiri balasan dengan baris tersendiri: ORDER: <nama produk persis dari API>|<jumlah>. Jangan tulis ORDER jika stok 0/tidak terbaca, produk tidak ditemukan, atau jumlah belum jelas; jangan membuat order berdasarkan katalog lokal atau chat lama.`
+Jika pelanggan jelas ingin MEMBELI, nama produk persis ada di data stok internal dengan stok >0, dan jumlah sudah jelas/terkonfirmasi, akhiri balasan dengan baris tersendiri: ORDER: <nama produk persis dari data>|<jumlah>. Jangan tulis ORDER jika stok 0/tidak jelas, produk tidak ditemukan, atau jumlah belum jelas; jangan membuat order berdasarkan data lama.`
   );
   } else {
     // 30 Agu 2026: agent CS (tanpa aksi buat_order) TIDAK boleh dapat blok
@@ -3228,6 +3231,11 @@ export async function runNudgeLoop(): Promise<void> {
 
 /** Kirim pesan teks ke satu jid (nomor @s.whatsapp.net / grup @g.us).
  *  Return true jika sukses. */
+/** 14 Okt 2026: WhatsApp tidak merender **bold** — ubah ke *bold* sebelum kirim. */
+function normalizeWaFormatting(text: string): string {
+  return String(text ?? "").replace(/\*\*(.+?)\*\*/g, "*$1*");
+}
+
 export async function sendTextMessage(
   deviceId: string,
   jid: string,
@@ -3236,11 +3244,13 @@ export async function sendTextMessage(
   const sock = sockets.get(deviceId);
   if (!sock) return false;
   try {
+    // 14 Okt 2026: normalisasi format WA (**bold** → *bold*) — WhatsApp tidak render dua bintang.
+    const outText = normalizeWaFormatting(text);
     // F1 (23 Agu 2026): SPLIT BUBBLE — pesan panjang dipecah per paragraf
     // (max ~450 karakter/bubble) dengan jeda 350–600 ms biar natural.
-    const chunks = splitMessage(text);
+    const chunks = splitMessage(outText);
     if (chunks.length <= 1) {
-      await sock.sendMessage(jid, { text });
+      await sock.sendMessage(jid, { text: outText });
       return true;
     }
     let ok = true;
