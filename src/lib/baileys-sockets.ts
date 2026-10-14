@@ -4,7 +4,9 @@ import { getDb } from "./db";
 import {
   callChat,
   callVision,
+  getProductAiConfig,
   providerModels,
+  providerSupportsVision,
   type AiProviderId,
   type ChatHistoryItem,
   type VisionImage,
@@ -1890,18 +1892,38 @@ async function maybeAutoReply(
             : body;
         // Peran agent (29 Agu 2026): gambar diproses oleh MODEL AGENT masing-masing
         // (Nevra/openai = vision produk; iKiko/deepseek = OCR nota/struk).
-        reply = await callVision(
-          mediaProvider,
-          mediaModel,
-          system,
-          mediaPrompt,
-          mediaList,
-          600,
-          0.3
-        ).catch((err) => {
-          logAutoReply("vision-fail", convoId, body, deviceId, `${mediaProvider}/${mediaModel}: ${String(err).slice(0, 140)}`);
-          return null;
-        });
+        // 14 Okt 2026 (fix): fallback vision berantai — kalau provider agent gagal
+        // (key OpenAI ditolak / konten model kosong), coba provider vision Pengaturan
+        // (default Gemini) supaya foto WA tetap terbaca & tidak "buta" lagi.
+        const vcfg = getProductAiConfig();
+        const visionAttempts: { provider: AiProviderId; model: string }[] = [
+          { provider: mediaProvider, model: mediaModel },
+        ];
+        if (
+          providerSupportsVision(vcfg.visionProvider) &&
+          !visionAttempts.some((a) => a.provider === vcfg.visionProvider)
+        ) {
+          visionAttempts.push({ provider: vcfg.visionProvider, model: vcfg.visionModel });
+        }
+        for (const attempt of visionAttempts) {
+          try {
+            const out = await callVision(
+              attempt.provider,
+              attempt.model,
+              system,
+              mediaPrompt,
+              mediaList,
+              600,
+              0.3
+            );
+            if (out && out.trim()) {
+              reply = out;
+              break;
+            }
+          } catch (err) {
+            logAutoReply("vision-fail", convoId, body, deviceId, `${attempt.provider}/${attempt.model}: ${String(err).slice(0, 140)}`);
+          }
+        }
       } catch (e) {
         logAutoReply("media-error", convoId, body, deviceId, String(e).slice(0, 160));
         reply = null;
@@ -3322,6 +3344,7 @@ export async function stopSession(deviceId: string) {
 // Sudah dibayar/dikirim/selesai → kirim terima kasih + ingatkan video unboxing.
 // Berjalan tiap 5 menit; cek pertama 1 menit setelah server start.
 let orderFollowUpStarted = false;
+let orderFollowUpRunning = false;
 
 /** REKAP HARIAN NEVRA (9 Okt 2026) — kirim ringkasan order/transaksi/nota 1x/hari (20:55 WITA) ke Telegram. */
 async function sendDailyRecapIfDue(db: ReturnType<typeof getDb>): Promise<void> {
@@ -3386,6 +3409,9 @@ export function startOrderFollowUpScheduler(): void {
   if (orderFollowUpStarted) return;
   orderFollowUpStarted = true;
   const tick = async () => {
+    // 14 Okt 2026: cegah tick paralel (pernah bikin pesan follow-up dobel terkirim).
+    if (orderFollowUpRunning) return;
+    orderFollowUpRunning = true;
     try {
       const db = getDb();
       // 09 Okt 2026: REKAP HARIAN (perintah Kapten) — kirim 1x/hari jam 20:55 WITA.
@@ -3429,9 +3455,12 @@ export function startOrderFollowUpScheduler(): void {
         .all() as { id: string; code: string; customer_id: string; device_id: string; wa: string }[];
 
       for (const o of done) {
+        // 14 Okt 2026 (perintah Kapten): order sudah diambil/bertransaksi → kabari barang dikirim,
+        // minta video unboxing & tes tanpa putus saat barang diterima.
         const text =
-          `Terima kasih sudah belanja di iKARAL! 🙏🙏 Jangan lupa buat VIDEO UNBOXING & TES ` +
-          `tanpa putus saat barang tiba ya kak — itu syarat garansi toko. Kalau ada kendala, langsung chat kami 😊`;
+          `📦 Barang ${o.code} sudah diambil kurir & dikirim ya kak, mohon ditunggu 🙏 ` +
+          `Begitu barang tiba, kirimkan video saat membuka & mengetes barangnya (unboxing + tes tanpa putus) — ` +
+          `itu syarat garansi toko ya kak 😊`;
         const sent = await sendFollowUpMessage(db, o.device_id, o.wa, text, o.customer_id);
         if (sent) {
           db.prepare(`UPDATE orders SET thanks_sent_at = ? WHERE id = ?`).run(
@@ -3464,6 +3493,8 @@ export function startOrderFollowUpScheduler(): void {
       try {
         console.log(JSON.stringify({ level: 50, time: new Date().toISOString(), class: "orderFollowUp", action: "error", err: String(e) }));
       } catch { /* ignore */ }
+    } finally {
+      orderFollowUpRunning = false;
     }
   };
   setInterval(tick, 5 * 60 * 1000);

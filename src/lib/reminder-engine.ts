@@ -61,10 +61,12 @@ export async function runReminderLoop(): Promise<void> {
     const cutoffPay = new Date(Date.now() - PAYMENT_FOLLOWUP_AFTER_MS).toISOString();
     const pendingOrders = db
       .prepare(
-        `SELECT id FROM orders WHERE status IN ('created', 'pending_payment') AND created_at <= ?`
+        `SELECT id, payment_method FROM orders WHERE status IN ('created', 'pending_payment') AND created_at <= ?`
       )
-      .all(cutoffPay) as { id: string }[];
+      .all(cutoffPay) as { id: string; payment_method?: string }[];
     for (const o of pendingOrders) {
+      // 14 Okt 2026: order COD tidak perlu pengingat pembayaran (bayar ke kurir saat pickup).
+      if (String(o.payment_method ?? "").toLowerCase() === "cod") continue;
       insertReminder(o.id, "payment_followup", now);
     }
 

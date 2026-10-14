@@ -150,6 +150,13 @@ const API_INTENT_STOP = new Set([
   "berapa", "harga", "stok", "ready", "tersedia", "cek", "cekkan", "info", "tolong", "dong", "ya",
   "apakah", "bisa", "boleh", "coba", "maksud", "maaf", "salah", "iya", "ok", "oke", "cod", "lihat", "lihatkan", "kirim", "gambar", "foto", "nya", "yang", "untuk", "dan",
   "dengan", "ada", "tidak", "merk", "merek", "brand", "produk", "barang", "saja", "dulu", "nih", "sudah", "udah", "saya",
+  // 14 Okt 2026 (fix pencarian): basa-basi & singkatan umum — jangan sampai ikut jadi query API.
+  "mw", "ta", "tanya", "brp", "brpa", "dgn", "dng", "utk", "yg", "sy", "sya", "bs", "bsa", "gmn",
+  "gimana", "klo", "kalo", "kalau", "msh", "msih", "masi", "masih", "tdk", "ga", "gak", "ngga", "nggak",
+  "engga", "bgt", "banget", "sdh", "blm", "belum", "udh", "dah", "deh", "sih", "lah", "kah", "kok",
+  "pasang", "sekalian", "mohon", "kk", "dek", "mas", "mbak", "pak", "om", "tante", "semua", "apa",
+  "juga", "kayak", "kaya", "gitu", "gini", "yah", "yaa", "sherlok", "serlok", "shareloc", "sherlock",
+  "lokasi", "alamat", "ongkir", "sampai", "sini", "situ", "sana", "bantu", "bantuin", "kasi", "kasih",
 ]);
 const API_PRODUCT_TYPES = new Set([
   "battery", "baterai", "batre", "batt", "lcd", "layar", "screen", "charger", "casan", "casing",
@@ -162,6 +169,10 @@ const API_BRANDS = new Set(["xiaomi", "redmi", "poco", "vivo", "oppo", "samsung"
 
 function produkQueries(texts: string[]): string[] {
   const out: string[] = [];
+  const pushQ = (q: string) => {
+    const s = q.trim();
+    if (s && !out.includes(s) && out.length < 7) out.push(s);
+  };
   for (const raw of texts) {
     const words = String(raw ?? "")
       .toLowerCase()
@@ -177,15 +188,22 @@ function produkQueries(texts: string[]): string[] {
     // Abaikan kalimat basa-basi/follow-up ("boleh lihat fotonya?", "maksud saya", "COD bisa?");
     // hanya cari jika ada tipe produk, merek, atau token model/SKU.
     if (!words.some((w) => API_PRODUCT_TYPES.has(w) || API_BRANDS.has(w) || /\d/.test(w))) continue;
-    // Buang kata kategori jika ada merek/model/kode agar API menerima pencarian yang cocok:
-    // "baterai Vivo S1 Pro" → "vivo s1 pro"; "battrey Xiaomi merk BT" → "xiaomi bt".
+    // Buang kata kategori agar frasa makin cocok: "baterai Vivo S1 Pro" → "vivo s1 pro".
     const identity = words.filter((w) => !API_PRODUCT_TYPES.has(w));
-    const primary = (identity.length ? identity : words).join(" ").trim();
-    const full = words.join(" ").trim();
-    for (const q of [primary, full]) {
-      if (q && !out.includes(q)) out.push(q);
-      if (out.length >= 2) return out;
-    }
+    const anchor = identity.length ? identity : words;
+    // 14 Okt 2026 (fix API string utuh): coba beberapa variasi frasa — panjang → pendek.
+    // API mencocokkan substring utuh, jadi frasa panjang yang "putus" (mis. "...pro k3...")
+    // sering kosong; frasa pendek memastikan minimal "merek + model" tetap ketemu.
+    pushQ(anchor.slice(0, 4).join(" "));
+    pushQ(anchor.slice(0, 3).join(" "));
+    pushQ(anchor.slice(0, 2).join(" "));
+    pushQ(anchor.slice(2, 5).join(" "));
+    pushQ(anchor.slice(-3).join(" "));
+    pushQ(anchor.slice(-2).join(" "));
+    // Cadangan terakhir: merek saja (hasil luas bila frasa spesifik tidak menemukan apa pun).
+    const brand = words.find((w) => API_BRANDS.has(w));
+    if (brand && brand.length >= 3) pushQ(brand);
+    if (out.length >= 7) break;
   }
   return out;
 }
@@ -209,7 +227,20 @@ export async function buildProdukPriceContext(body: string, recentBodies: string
   const lastQuery = queries[0];
   let list: ProdukItem[] = [];
   try {
-    list = dedupe((await Promise.all(queries.map((q) => searchProdukCatalog(q, 20)))).flat());
+    // 14 Okt 2026: frasa spesifik dulu (maks 3 kandidat, paralel); kandidat tambahan
+    // (termasuk merek saja) hanya dicoba bila ketiganya kosong.
+    const phraseQueries = queries.slice(0, 3);
+    const extraQueries = queries.slice(3);
+    list = dedupe((await Promise.all(phraseQueries.map((q) => searchProdukCatalog(q, 20)))).flat());
+    if (!list.length) {
+      for (const q of extraQueries) {
+        const res = await searchProdukCatalog(q, 20);
+        if (res.length) {
+          list = dedupe(res);
+          break;
+        }
+      }
+    }
   } catch {
     list = [];
   }
@@ -242,8 +273,11 @@ function matchProdukName(query: string, items: ProdukItem[]): ProdukItem | null 
   if (!q) return null;
   const exact = items.find((it) => norm(it.name) === q);
   if (exact) return exact;
-  const ignored = new Set(["battery", "baterai", "battrey", "batre", "batt", "part", "parts", "accessories", "accessory"]);
-  const tokens = (s: string) => norm(s).split(" ").filter((w) => w.length >= 2 && !ignored.has(w));
+  const ignored = new Set(["battery", "baterai", "battrey", "batre", "batt", "part", "parts", "accessories", "accessory", "ori", "syx", "gmx", "incell", "oem", "for", "dan", "untuk", "dengan"]);
+  const tokens = (s: string) =>
+    norm(s)
+      .split(" ")
+      .filter((w) => w.length >= 2 && !ignored.has(w) && !/^\d{3,5}mah$/.test(w));
   const qt = [...new Set(tokens(q))];
   if (!qt.length) return null;
   const ranked = items.map((it) => {
@@ -266,12 +300,16 @@ function produkOrderQueries(name: string): string[] {
   const bi = words.findIndex((w) => brands.has(w));
   if (bi >= 0) {
     const next = words.slice(bi + 1).filter((w) => !["battery", "baterai", "battrey", "batre", "bt-accessories", "ori", "premium", "syx"].includes(w));
-    if (next.length) queries.push([words[bi], ...next.slice(0, 2)].join(" "));
+    if (next.length >= 2) queries.push([words[bi], ...next.slice(0, 2)].join(" "));
+    else if (next.length) queries.push([words[bi], ...next].join(" "));
   }
   const codes = words.filter((w) => /^[a-z]{1,6}[a-z0-9-]*\d[a-z0-9-]*$/i.test(w) && w.length >= 2);
   for (const code of codes.slice(0, 1)) if (!queries.includes(code)) queries.push(code);
-  for (const q of produkQueries([name])) if (!queries.includes(q)) queries.push(q);
-  return [...new Set(queries)].slice(0, 2);
+  // 14 Okt 2026: variasi frasa bersih (merek+model dst) + cadangan — validasi order jangan zonk.
+  for (const q of produkQueries([name])) {
+    if (!queries.includes(q) && queries.length < 5) queries.push(q);
+  }
+  return [...new Set(queries)].slice(0, 5);
 }
 
 /** Validasi order ulang terhadap API fresh; katalog lokal hanya dipakai untuk productId internal kasir. */
