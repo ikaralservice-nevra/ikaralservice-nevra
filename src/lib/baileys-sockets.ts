@@ -91,6 +91,26 @@ const reconnectAttempts: Map<string, number> =
   waGlobal.__waReconnectAttempts ?? (waGlobal.__waReconnectAttempts = new Map());
 const MAX_RECONNECT_ATTEMPTS = 20;
 
+// 15 Okt 2026 (audit Thex): pengiriman WA di atas socket half-open bisa hang
+// selamanya tanpa error (pesan tidak terkirim & tidak ada reconnect). Semua
+// kiriman dibungkus timeout — kalau lewat, socket dipaksa tutup supaya
+// connection.update "close" memicu auto-reconnect (auto-heal).
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`timeout ${ms}ms`)), ms);
+    p.then(
+      (v) => {
+        clearTimeout(t);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      }
+    );
+  });
+}
+
 export async function startQrSession(deviceId: string): Promise<string | null> {
   const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = await loadBaileys();
 
@@ -178,6 +198,18 @@ export async function startQrSession(deviceId: string): Promise<string | null> {
           reconnectAttempts.delete(deviceId);
           setDeviceStatus(deviceId, "disconnected", false);
           logConnection(deviceId, "disconnect", `closed (${statusCode ?? "unknown"}) — auto-reconnect berhenti setelah ${MAX_RECONNECT_ATTEMPTS} percobaan`);
+          // 15 Okt 2026 (audit Thex): beri tahu admin lewat bot Telegram —
+          // sebelumnya menyerah diam-diam & agent terlihat "tidak merespons".
+          try {
+            monitorEvent(
+              "device_offline",
+              `📵 Device WA menyerah reconnect: ${deviceId}`,
+              `Auto-reconnect berhenti setelah ${MAX_RECONNECT_ATTEMPTS} percobaan (kode ${statusCode ?? "unknown"}). Scan ulang QR di Pengaturan → Devices, atau restart service.`,
+              { deviceId }
+            );
+          } catch {
+            /* notif opsional */
+          }
           return;
         }
         // 515: sambung ulang segera (pairing baru saja selesai).
@@ -3424,13 +3456,13 @@ export async function sendTextMessage(
     // (max ~450 karakter/bubble) dengan jeda 350–600 ms biar natural.
     const chunks = splitMessage(outText);
     if (chunks.length <= 1) {
-      await sock.sendMessage(jid, { text: outText });
+      await withTimeout(sock.sendMessage(jid, { text: outText }), 15000);
       return true;
     }
     let ok = true;
     for (const c of chunks) {
       try {
-        await sock.sendMessage(jid, { text: c });
+        await withTimeout(sock.sendMessage(jid, { text: c }), 15000);
         await new Promise((r) => setTimeout(r, 350 + Math.floor(Math.random() * 250)));
       } catch {
         ok = false;
@@ -3440,6 +3472,13 @@ export async function sendTextMessage(
     return ok;
   } catch (e) {
     console.error(`[send] ${jid} gagal:`, (e as Error).message);
+    // 15 Okt 2026 (audit Thex): gagal kirim (termasuk timeout) → paksa socket
+    // tutup agar auto-reconnect jalan, bukan diam setengah-mati.
+    try {
+      sock.end?.(new Error("kirim gagal/timeout — paksa reconnect"));
+    } catch {
+      /* ignore */
+    }
     return false;
   }
 }
