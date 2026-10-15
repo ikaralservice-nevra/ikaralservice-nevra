@@ -831,6 +831,10 @@ const pendingReplyTimers = new Map<
 // di-merge ke timer coalesce, bukan diproses paralel.
 const autoReplyBusy = new Set<string>();
 
+// 15 Okt 2026 (audit Thex): catat kapan terakhir alert "device offline" per
+// device — biar bot Telegram tidak dibanjiri saat socket mati lama.
+const deviceOfflineAlerted = new Map<string, number>();
+
 async function firePendingReply(convoId: string) {
   const entry = pendingReplyTimers.get(convoId);
   if (!entry) return;
@@ -2184,7 +2188,12 @@ async function maybeAutoReply(
 
     // Tunggu socket benar-benar connected, baru kirim.
     const ready = await waitForDeviceConnected(deviceId, 5000);
-    if (!ready) return;
+    if (!ready) {
+      // 15 Okt 2026 (audit Thex): dulu diam-diam drop balasan saat device
+      // offline — sekarang dicatat supaya terlihat di log & mudah diaudit.
+      logAutoReply("send-blocked-device-offline", convoId, body, deviceId);
+      return;
+    }
 
     let sentAny = false;
     let lastText = "";
@@ -3491,6 +3500,35 @@ export async function waitForDeviceConnected(
           .prepare(`SELECT status, paired FROM devices WHERE id = ?`)
           .get(deviceId) as { status: string; paired: number } | undefined;
         if (row && row.status === "connected" && row.paired === 1) return true;
+      } catch {
+        /* ignore */
+      }
+    } else {
+      // 15 Okt 2026 (audit Thex): socket hilang padahal DB bilang connected →
+      // sesi WA mati (perlu scan QR ulang). Tandai disconnected + alert bot
+      // Telegram (cooldown 60 menit per device) supaya admin segera tahu.
+      try {
+        const row = getDb()
+          .prepare(`SELECT status FROM devices WHERE id = ?`)
+          .get(deviceId) as { status: string } | undefined;
+        if (row && row.status === "connected") {
+          setDeviceStatus(deviceId, "disconnected", false);
+          const nowMs = Date.now();
+          const lastAlert = deviceOfflineAlerted.get(deviceId) ?? 0;
+          if (nowMs - lastAlert > 60 * 60 * 1000) {
+            deviceOfflineAlerted.set(deviceId, nowMs);
+            try {
+              monitorEvent(
+                "device_offline",
+                `📵 Device WA terputus: ${deviceId}`,
+                "Sesi WhatsApp device ini mati (socket hilang) padahal status DB connected. Scan ulang QR di Pengaturan → Devices agar agent bisa balas lagi.",
+                { deviceId }
+              );
+            } catch {
+              /* notif opsional */
+            }
+          }
+        }
       } catch {
         /* ignore */
       }

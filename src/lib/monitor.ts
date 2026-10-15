@@ -46,7 +46,8 @@ export type MonitorEventType =
   | "form_komplain"
   | "form_komplain_diterima"
   | "cs_handoff"
-  | "new_incoming";
+  | "new_incoming"
+  | "device_offline";
 
 export function monitorEvent(
   type: MonitorEventType,
