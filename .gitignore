@@ -6,3 +6,8 @@ node_modules/
 
 # build artifacts lama
 .next.*
+
+# runtime state & artifacts
+bot/.bot-state.json
+tsconfig.tsbuildinfo
+backup-20261008/

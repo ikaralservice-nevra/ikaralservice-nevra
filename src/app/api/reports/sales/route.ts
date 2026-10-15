@@ -27,7 +27,7 @@ export async function GET(req: NextRequest) {
     .prepare(`SELECT COUNT(*) AS c FROM orders WHERE created_at >= ?`)
     .get(start) as { c: number };
   const paidRow = db
-    .prepare(`SELECT COUNT(*) AS c FROM orders WHERE status = 'paid' AND paid_at >= ?`)
+    .prepare(`SELECT COUNT(*) AS c FROM orders WHERE paid_at IS NOT NULL AND paid_at >= ?`)
     .get(start) as { c: number };
   const completedRow = db
     .prepare(`SELECT COUNT(*) AS c FROM orders WHERE status = 'completed' AND paid_at >= ?`)
@@ -45,8 +45,8 @@ export async function GET(req: NextRequest) {
 
   // ── Produk terlaris (dari semua order dalam range) ──
   const orderRows = db
-    .prepare(`SELECT items, status FROM orders WHERE created_at >= ?`)
-    .all(start) as { items: string; status: string }[];
+    .prepare(`SELECT items, paid_at FROM orders WHERE created_at >= ?`)
+    .all(start) as { items: string; paid_at: string | null }[];
   const productMap = new Map<
     string,
     { name: string; qty: number; revenue: number }
@@ -57,7 +57,9 @@ export async function GET(req: NextRequest) {
       for (const it of items) {
         const cur = productMap.get(it.productName) ?? { name: it.productName, qty: 0, revenue: 0 };
         cur.qty += Number(it.qty ?? 1);
-        if (o.status === "paid") cur.revenue += Number(it.price ?? 0) * Number(it.qty ?? 1);
+        // 14 Okt 2026 (fix): revenue dihitung dari order LUNAS (paid_at terisi),
+        // bukan hanya status='paid' — order shipped/completed tetap masuk omset.
+        if (o.paid_at) cur.revenue += Number(it.price ?? 0) * Number(it.qty ?? 1);
         productMap.set(it.productName, cur);
       }
     } catch {
@@ -72,7 +74,7 @@ export async function GET(req: NextRequest) {
   const sourceRows = db
     .prepare(
       `SELECT source, SUM(total) AS revenue, COUNT(*) AS c
-       FROM orders WHERE status = 'paid' AND paid_at >= ? GROUP BY source ORDER BY revenue DESC`
+       FROM orders WHERE paid_at IS NOT NULL AND paid_at >= ? GROUP BY source ORDER BY revenue DESC`
     )
     .all(start) as { source: string; revenue: number; c: number }[];
   const revenueBySource = sourceRows.map((r) => ({
@@ -102,7 +104,7 @@ export async function GET(req: NextRequest) {
   // ── Total ──
   const totals = db
     .prepare(
-      `SELECT SUM(total) AS revenue, COUNT(*) AS c FROM orders WHERE status = 'paid' AND paid_at >= ?`
+      `SELECT SUM(total) AS revenue, COUNT(*) AS c FROM orders WHERE paid_at IS NOT NULL AND paid_at >= ?`
     )
     .get(start) as { revenue: number | null; c: number };
 

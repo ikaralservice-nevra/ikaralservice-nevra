@@ -14,6 +14,7 @@ import {
   AtSign,
   SlidersHorizontal,
   Image as ImageIcon,
+  FileText,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { ChannelMark } from "@/components/channel-mark";
@@ -338,15 +339,27 @@ export default function InboxPage() {
                             <ShoppingCart className="h-3.5 w-3.5" /> Link Pembayaran
                           </div>
                         )}
-                        {m.mediaUrl && m.kind === "image" && (
+                        {m.mediaUrl && (m.kind === "image" || m.kind === "sticker") && (
                           <a href={m.mediaUrl} target="_blank" rel="noreferrer" className="mb-2 block overflow-hidden rounded-[8px] border border-white/20">
                             <img src={m.mediaUrl} alt={m.mediaName || "Gambar dari customer"} className="max-h-72 w-full object-contain" loading="lazy" />
                           </a>
                         )}
-                        {m.kind === "image" && !m.mediaUrl && (
+                        {m.mediaUrl && m.kind === "video" && (
+                          <video src={m.mediaUrl} controls className="mb-2 max-h-72 w-full rounded-[8px] border border-white/20" />
+                        )}
+                        {m.mediaUrl && m.kind === "audio" && (
+                          <audio src={m.mediaUrl} controls className="mb-2 w-full" />
+                        )}
+                        {m.mediaUrl && m.kind === "document" && (
+                          <a href={m.mediaUrl} target="_blank" rel="noreferrer" className="mb-2 flex items-center gap-2 rounded-[8px] border border-white/20 bg-white/10 px-3 py-2 text-xs font-medium">
+                            <FileText className="h-4 w-4 shrink-0" />
+                            <span className="truncate">{m.mediaName || "Dokumen"}</span>
+                          </a>
+                        )}
+                        {!m.mediaUrl && (m.kind === "image" || m.kind === "video" || m.kind === "audio" || m.kind === "document" || m.kind === "sticker") && (
                           <div className="mb-1 flex items-center gap-1 text-xs opacity-75">
                             <ImageIcon className="h-3.5 w-3.5" />
-                            {m.mediaError ? `Gambar gagal diunduh: ${m.mediaError}` : "Gambar belum tersedia"}
+                            {m.mediaError ? `Media gagal diunduh: ${m.mediaError}` : "Media belum tersedia"}
                           </div>
                         )}
                         <p className="whitespace-pre-wrap">{m.body}</p>

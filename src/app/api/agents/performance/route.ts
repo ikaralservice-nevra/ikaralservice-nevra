@@ -22,8 +22,8 @@ export async function GET(req: NextRequest) {
     .prepare(
       `SELECT a.id AS agent_id, a.name AS agent_name,
         (SELECT COUNT(*) FROM conversations c WHERE c.assigned_agent_id = a.id) AS conversations,
-        (SELECT COUNT(*) FROM orders o WHERE o.assigned_agent_id = a.id AND o.status = 'paid') AS closed,
-        (SELECT COALESCE(SUM(o.total), 0) FROM orders o WHERE o.assigned_agent_id = a.id AND o.status = 'paid') AS revenue
+        (SELECT COUNT(*) FROM orders o WHERE o.assigned_agent_id = a.id AND o.paid_at IS NOT NULL) AS closed,
+        (SELECT COALESCE(SUM(o.total), 0) FROM orders o WHERE o.assigned_agent_id = a.id AND o.paid_at IS NOT NULL) AS revenue
        FROM ai_agents a ORDER BY revenue DESC`
     )
     .all() as Record<string, unknown>[];

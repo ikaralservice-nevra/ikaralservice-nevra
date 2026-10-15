@@ -18,10 +18,10 @@ export async function GET(req: NextRequest) {
   // enrich with live order stats
   const enriched = agents.map((a) => {
     const closed = db
-      .prepare(`SELECT COUNT(*) AS c FROM orders WHERE assigned_agent_id = ? AND status = 'paid'`)
+      .prepare(`SELECT COUNT(*) AS c FROM orders WHERE assigned_agent_id = ? AND paid_at IS NOT NULL`)
       .get(a.id) as { c: number };
     const revenue = db
-      .prepare(`SELECT COALESCE(SUM(total), 0) AS total FROM orders WHERE assigned_agent_id = ? AND status = 'paid'`)
+      .prepare(`SELECT COALESCE(SUM(total), 0) AS total FROM orders WHERE assigned_agent_id = ? AND paid_at IS NOT NULL`)
       .get(a.id) as { total: number };
     const unread = db
       .prepare(`SELECT COALESCE(SUM(unread), 0) AS c FROM conversations WHERE assigned_agent_id = ?`)

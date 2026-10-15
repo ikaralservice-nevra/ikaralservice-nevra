@@ -31,6 +31,13 @@ export default function ReportsPage() {
   const [summary, setSummary] = useState<ReportSummary | null>(null);
   const [revenue, setRevenue] = useState<RevenuePoint[]>([]);
   const [loading, setLoading] = useState(true);
+  // F4 (23 Agu 2026): laporan sales — funnel, top produk, jam sibuk.
+  const [sales, setSales] = useState<{
+    funnel: { chats: number; orders: number; paid: number; completed: number; chatToOrder: number; orderToPaid: number; paidToCompleted: number };
+    topProducts: { name: string; qty: number; revenue: number }[];
+    revenueBySource: { source: string; revenue: number; orders: number }[];
+    peakHours: { label: string; revenue: number; orders: number }[];
+  } | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -38,8 +45,15 @@ export default function ReportsPage() {
       const res = await api.reportSummary(range);
       setSummary(res.summary);
       setRevenue(res.revenue);
-      const salesRes = await fetchApi(`/api/reports/sales?range=${range}`);
-      if (salesRes.ok) setSales(await salesRes.json());
+      try {
+        const salesRes = await fetchApi(`/api/reports/sales?range=${range}`);
+        if (salesRes.ok) setSales(await salesRes.json());
+      } catch {
+        /* laporan sales opsional — jangan blok laman */
+      }
+    } catch {
+      setSummary(null);
+      setRevenue([]);
     } finally {
       setLoading(false);
     }
@@ -48,14 +62,6 @@ export default function ReportsPage() {
   useEffect(() => {
     load();
   }, [load]);
-
-  // F4 (23 Agu 2026): laporan sales — funnel, top produk, jam sibuk.
-  const [sales, setSales] = useState<{
-    funnel: { chats: number; orders: number; paid: number; completed: number; chatToOrder: number; orderToPaid: number; paidToCompleted: number };
-    topProducts: { name: string; qty: number; revenue: number }[];
-    revenueBySource: { source: string; revenue: number; orders: number }[];
-    peakHours: { label: string; revenue: number; orders: number }[];
-  } | null>(null);
 
   return (
     <div className="space-y-6">

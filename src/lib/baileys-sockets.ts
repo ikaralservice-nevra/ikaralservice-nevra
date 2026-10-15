@@ -1,5 +1,8 @@
 import path from "node:path";
-import { WA_SESSIONS_DIR, RUNTIME_DATA_DIR } from "./runtime-paths";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import { WA_SESSIONS_DIR, RUNTIME_DATA_DIR, MESSAGE_MEDIA_DIR } from "./runtime-paths";
 import { getDb } from "./db";
 import {
   callChat,
@@ -37,7 +40,7 @@ import {
   kuponCaption,
 } from "./nevra-cod/flow";
 import { searchKnowledge } from "./web-search";
-import { saveIncomingMessageMedia, readMessageMedia } from "./message-media";
+import { saveIncomingMessageMedia, saveOutgoingMessageMedia, readMessageMedia } from "./message-media";
 import { extractOcrText } from "./ocr";
 import { getAgentDataAccess, getAgentProductScope, productIsInAgentScope, type AgentProductScope } from "./agent-api";
 
@@ -313,21 +316,26 @@ export async function startQrSession(deviceId: string): Promise<string | null> {
         const messageId = `msg_${Math.random().toString(36).slice(2, 10)}`;
         let storedMedia: { path: string; mime: string; size: number } | null = null;
         let mediaError = "";
-        // Simpan gambar asli di disk agar operator dapat melihatnya kembali di Inbox.
-        // Download dilakukan best-effort; kegagalan menyimpan media tidak boleh
-        // menggagalkan pencatatan teks/caption dan auto-reply AI.
-        if (info.kind === "image") {
+        // Simpan media asli (gambar/video/audio/dokumen/stiker) agar operator bisa melihatnya
+        // kembali di Inbox — layaknya tampilan WhatsApp/IG DM. Download best-effort.
+        const SAVEABLE_MEDIA_KINDS = new Set(["image", "video", "audio", "document", "sticker"]);
+        const MEDIA_MIME_FALLBACK: Record<string, string> = {
+          image: "image/jpeg",
+          video: "video/mp4",
+          audio: "audio/ogg",
+          document: "application/octet-stream",
+          sticker: "image/webp",
+        };
+        if (SAVEABLE_MEDIA_KINDS.has(info.kind)) {
           try {
             // 13 Okt 2026 (fix produksi): Baileys v7 TIDAK punya sock.downloadMediaMessage —
-            // pakai export downloadMediaMessage dari paket baileys. Sebelumnya 0/122 gambar
-            // WA pernah tersimpan (hanya IG) & vision WA ikut gagal diam-diam.
-            const imageBuffer = await downloadWaMedia(msg, content);
-            storedMedia = await saveIncomingMessageMedia(
-              imageBuffer,
-              info.media?.mediaType || "image/jpeg",
-              messageId
+            // pakai export downloadMediaMessage dari paket baileys.
+            const mediaBuffer = await downloadWaMedia(msg, content);
+            const mime = String(
+              info.media?.mediaType || MEDIA_MIME_FALLBACK[info.kind] || "application/octet-stream"
             );
-            if (!storedMedia) throw new Error("gagal simpan media (bukan gambar)");
+            storedMedia = await saveIncomingMessageMedia(mediaBuffer, mime, messageId);
+            if (!storedMedia) throw new Error("gagal simpan media");
           } catch (error) {
             mediaError = error instanceof Error ? error.message.slice(0, 160) : "Gagal mengunduh media";
             storedMedia = null;
@@ -347,7 +355,9 @@ export async function startQrSession(deviceId: string): Promise<string | null> {
           deviceId,
           storedMedia?.path ?? "",
           storedMedia?.mime ?? "",
-          info.kind === "image" ? `foto-${messageId}.${(storedMedia?.mime || "image/jpeg").split("/")[1] || "jpg"}` : "",
+          SAVEABLE_MEDIA_KINDS.has(info.kind)
+            ? `${info.kind}-${messageId}.${((storedMedia?.mime || "application/octet-stream").split("/")[1] || "bin").split(";")[0] || "bin"}`
+            : "",
           storedMedia?.size ?? 0,
           mediaError
         );
@@ -917,7 +927,11 @@ async function sendOrderNota(
       mimetype: "application/pdf",
       caption: strukCaption(code),
     });
-    persistOutMessage(db, convoId, `📄 Nota ${code}`, agentName, deviceId, "document", agentId);
+    persistOutMessage(db, convoId, `📄 Nota ${code}`, agentName, deviceId, "document", agentId, {
+      buffer: pdf,
+      mime: "application/pdf",
+      name: `Nota-${code.replace(/[^a-zA-Z0-9-]/g, "")}.pdf`,
+    });
     return true;
   } catch {
     return false;
@@ -988,7 +1002,11 @@ async function sendOrderKupon(
     } catch {
       /* simpan opsional */
     }
-    persistOutMessage(db, convoId, `🎟️ Kupon ${code}`, agentName, deviceId, "image", agentId);
+    persistOutMessage(db, convoId, `🎟️ Kupon ${code}`, agentName, deviceId, "image", agentId, {
+      buffer: png,
+      mime: "image/png",
+      name: `Kupon-${code.replace(/[^a-zA-Z0-9-]/g, "")}.png`,
+    });
     return true;
   } catch {
     return false;
@@ -1018,6 +1036,53 @@ async function downloadWaMedia(msg: unknown, content: unknown): Promise<Buffer> 
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("gagal unduh media");
+}
+
+/** 14 Okt 2026 (perintah Kapten): VIDEO WA — ekstrak maks 4 frame merata (ffmpeg),
+ *  gabung jadi satu kolase JPEG (kiri→kanan = urutan waktu), kembalikan base64.
+ *  Supaya model vision agent (deepseek-v4-flash-vision-exp / gemini) bisa
+ *  "melihat" isi video. Best-effort: gagal → null → jalur teks biasa. */
+async function videoFramesMontage(buffer: Buffer): Promise<string | null> {
+  const tmp = os.tmpdir();
+  const id = `wav-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const inFile = path.join(tmp, `${id}.mp4`);
+  const outFile = path.join(tmp, `${id}-mont.jpg`);
+  const frames: string[] = [];
+  const runFf = (args: string[]): Promise<void> =>
+    new Promise((resolve, reject) => {
+      execFile("ffmpeg", args, { timeout: 90000, maxBuffer: 8 * 1024 * 1024 }, (err) =>
+        err ? reject(err) : resolve()
+      );
+    });
+  try {
+    fs.writeFileSync(inFile, buffer);
+    const framePat = path.join(tmp, `${id}-%02d.jpg`);
+    await runFf([
+      "-y", "-loglevel", "error", "-i", inFile,
+      "-vf", "fps=1/3,scale=360:-2",
+      "-frames:v", "4", framePat,
+    ]);
+    for (let i = 1; i <= 4; i++) {
+      const f = path.join(tmp, `${id}-${String(i).padStart(2, "0")}.jpg`);
+      if (fs.existsSync(f)) frames.push(f);
+    }
+    if (!frames.length) return null;
+    let useFile = frames[0];
+    if (frames.length >= 2) {
+      const inputs: string[] = [];
+      for (const f of frames) inputs.push("-i", f);
+      await runFf(["-y", "-loglevel", "error", ...inputs, "-filter_complex", `hstack=${frames.length}`, outFile]);
+      if (fs.existsSync(outFile)) useFile = outFile;
+    }
+    const b64 = fs.readFileSync(useFile).toString("base64");
+    return b64.length > 200 ? b64 : null;
+  } catch {
+    return null;
+  } finally {
+    for (const f of [inFile, outFile, ...frames]) {
+      try { fs.unlinkSync(f); } catch { /* bersih-bersih */ }
+    }
+  }
 }
 
 /** FORM KOMPLAIN (13 Okt 2026, perintah Kapten): PDF formulir komplain — HANYA
@@ -1056,7 +1121,11 @@ async function sendComplaintForm(
         "Mohon diisi lengkap (data & identitas kakak), lalu kirim kembali ke chat ini ya kak. " +
         "Setelah form kami terima, admin akan memeriksa dan menghubungi kakak. 🙏",
     });
-    persistOutMessage(db, convoId, "📋 Formulir Komplain iKARAL (PDF)", agentName, deviceId, "document", agentId);
+    persistOutMessage(db, convoId, "📋 Formulir Komplain iKARAL (PDF)", agentName, deviceId, "document", agentId, {
+      buffer: pdf,
+      mime: "application/pdf",
+      name: "Form-Komplain-iKaral.pdf",
+    });
     return true;
   } catch (e) {
     logAutoReply("form-error", convoId, "", deviceId, String(e).slice(0, 160));
@@ -1603,6 +1672,57 @@ async function maybeAutoReply(
       return;
     }
 
+    // HANDOFF SERVICE KE CS (14 Okt 2026, perintah Kapten): line SALES (Nevra)
+    // menerima pertanyaan service/perbaikan/tracking → lempar ke CS iKiko sesuai
+    // kota customer secara deterministik (tanpa AI) supaya tidak pernah ditangani
+    // sebagai sales. Komplain/garansi tetap lewat jalur eskalasi di atas.
+    if (agentAllowsAction(agent, "create_order")) {
+      const bodyLow = body.toLowerCase();
+      const svcAsk =
+        /(tracking|nota service|nomor nota|status servis|status service|status hp|kapan selesai|servis hp|service hp|perbaikan|diperbaiki|dalam proses service|service dulu)/i.test(bodyLow) ||
+        !!extractServiceCode(body);
+      const buyAsk = /(beli|order|pesan|harga|berapa|stok|ready|ongkir|cara.?bayar|katalog|sparepart|baterai|batre|lcd|charger|casing|aksesoris|antigores|anti gores)/i.test(bodyLow);
+      if (svcAsk && !buyAsk) {
+        const masArea = /\bmas\b|kawasan mas|renovasi/i.test(bodyLow);
+        const manadoArea = /manado|tondano|minahasa|sulut|bitung|kotamobagu|tomohon/i.test(bodyLow);
+        let csNum = "6281285000239";
+        let csText =
+          "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
+          "Silakan chat langsung ke wa.me/6281285000239 (CS iKARAL Palu), nanti dibantu detailnya 😊";
+        if (masArea) {
+          csNum = "6281355979791";
+          csText =
+            "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
+            "Silakan chat ke wa.me/6281355979791 (CS iKARAL Manado) ya — mohon maaf, cabang kawasan Mas sedang tutup sementara karena renovasi 🙏";
+        } else if (manadoArea) {
+          csNum = "6282188866188";
+          csText =
+            "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
+            "Silakan chat ke wa.me/6282188866188 (CS Apple Service Manado), nanti dibantu detailnya 😊";
+        }
+        const readyCs = await waitForDeviceConnected(deviceId, 5000);
+        if (readyCs) {
+          const sentCs = await sendTextMessage(deviceId, fromJid, csText);
+          if (sentCs) {
+            persistOutMessage(db, convoId, csText, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+            db.prepare(
+              `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+            ).run(csText, new Date().toISOString(), convoId);
+            logAutoReply("cs-handoff", convoId, body, deviceId, csNum);
+            try {
+              monitorEvent(
+                "cs_handoff",
+                `🔀 Service diarahkan ke CS: ${customerName}`,
+                `Line ${String(device?.number ?? "")} → CS ${csNum} · "${body.slice(0, 100)}"`,
+                { customerId, convoId, deviceId, csNumber: csNum }
+              );
+            } catch { /* opsional */ }
+          }
+        }
+        return;
+      }
+    }
+
     // F1 (23 Agu 2026): KUOTA ANTI-SPAM HARGA — maks 3x tanya harga per
     // kategori per pelanggan per hari. Setelah itu AI tidak sebut harga lagi.
     const quotaCategory = detectPriceCategory(db, body);
@@ -1863,25 +1983,36 @@ async function maybeAutoReply(
     const isImage = info?.kind === "image";
     const isAudio = info?.kind === "audio";
     const isDoc = info?.kind === "document";
-    if ((isImage || isAudio || isDoc) && rawMsg) {
+    const isVideo = info?.kind === "video";
+    if ((isImage || isAudio || isDoc || isVideo) && rawMsg) {
       try {
         // 13 Okt 2026 (fix): pakai export downloadMediaMessage (sock method tidak ada di v7).
         const contentMsg = (rawMsg as { message?: unknown }).message;
         if (!contentMsg) throw new Error("konten media tidak ada pada pesan");
         const buffer = await downloadWaMedia(rawMsg, contentMsg);
         if (!buffer || buffer.length === 0) throw new Error("buffer media kosong");
-        const fallbackMime = isImage
-          ? "image/jpeg"
-          : isAudio
-            ? "audio/ogg; codecs=opus"
-            : "application/pdf";
-        const mediaList: VisionImage[] = [
-          { data: buffer.toString("base64"), mediaType: info?.media?.mediaType || fallbackMime },
-        ];
+        // 14 Okt 2026 (perintah Kapten): VIDEO — ekstrak maks 4 frame (ffmpeg)
+        // jadi satu kolase gambar, lalu dikenali model vision agent.
+        let mediaList: VisionImage[];
+        if (isVideo) {
+          const mont = await videoFramesMontage(buffer);
+          if (!mont) throw new Error("gagal ekstrak frame video");
+          mediaList = [{ data: mont, mediaType: "image/jpeg" }];
+        } else {
+          const fallbackMime = isImage
+            ? "image/jpeg"
+            : isAudio
+              ? "audio/ogg; codecs=opus"
+              : "application/pdf";
+          mediaList = [
+            { data: buffer.toString("base64"), mediaType: info?.media?.mediaType || fallbackMime },
+          ];
+        }
         // Audio & PDF: paksa Gemini (multimodal) kalau provider agent bukan Gemini.
+        // Foto & video: pakai model agent (Nevra deepseek vision / iKiko OCR).
         let mediaProvider = provider as AiProviderId;
         let mediaModel = model;
-        if (!isImage && provider !== "gemini") {
+        if ((isAudio || isDoc) && provider !== "gemini") {
           mediaProvider = "gemini";
           mediaModel = "gemini-3.1-flash-lite";
         }
@@ -1889,7 +2020,9 @@ async function maybeAutoReply(
           ? `Transkripsi pesan suara ini, lalu balas sesuai peranmu (${String(agent.name ?? "AI")} iKARAL). Jika audio tidak jelas, minta kirim ulang via teks.`
           : isDoc
             ? `Baca dokumen/PDF ini, rangkum poin penting, lalu balas sesuai peranmu (${String(agent.name ?? "AI")} iKARAL). Jika tidak terbaca, minta kirim teks.`
-            : body;
+            : isVideo
+              ? `Customer mengirim VIDEO. Ini kolase beberapa frame dari video tersebut (kiri ke kanan = urutan waktu). Pahami isinya, lalu balas sesuai peranmu (${String(agent.name ?? "AI")} iKARAL). Jika tidak jelas, minta customer jelaskan dengan santai.`
+              : body;
         // Peran agent (29 Agu 2026): gambar diproses oleh MODEL AGENT masing-masing
         // (Nevra/openai = vision produk; iKiko/deepseek = OCR nota/struk).
         // 14 Okt 2026 (fix): fallback vision berantai — kalau provider agent gagal
@@ -2084,7 +2217,9 @@ async function maybeAutoReply(
             if (b64) {
               const okP = await sendProductImage(deviceId, fromJid, b64, imgName.slice(0, 900));
               if (okP) {
-                persistOutMessage(db, convoId, `📷 ${imgName}`, String(agent.name ?? "AI"), deviceId, "image", String(agent.id ?? ""));
+                let imgBuf: Buffer | undefined;
+                try { imgBuf = Buffer.from(String(b64).replace(/^data:[^;]+;base64,/, ""), "base64"); } catch { imgBuf = undefined; }
+                persistOutMessage(db, convoId, `📷 ${imgName}`, String(agent.name ?? "AI"), deviceId, "image", String(agent.id ?? ""), imgBuf && imgBuf.length ? { buffer: imgBuf, mime: "image/jpeg", name: `${imgName}.jpg` } : undefined);
                 sentAny = true;
                 lastText = lastText || `📷 ${imgName}`;
                 continue;
@@ -2105,7 +2240,9 @@ async function maybeAutoReply(
         }
         const ok = await sendProductImage(deviceId, fromJid, String(prod.image), String(prod.name));
         if (ok) {
-          persistOutMessage(db, convoId, `📷 ${String(prod.name)}`, String(agent.name ?? "AI"), deviceId, "image", String(agent.id ?? ""));
+          let imgBuf2: Buffer | undefined;
+          try { imgBuf2 = Buffer.from(String(prod.image).replace(/^data:[^;]+;base64,/, ""), "base64"); } catch { imgBuf2 = undefined; }
+          persistOutMessage(db, convoId, `📷 ${String(prod.name)}`, String(agent.name ?? "AI"), deviceId, "image", String(agent.id ?? ""), imgBuf2 && imgBuf2.length ? { buffer: imgBuf2, mime: "image/jpeg", name: `${String(prod.name)}.jpg` } : undefined);
           sentAny = true;
           lastText = lastText || `📷 ${String(prod.name)}`;
         } else {
@@ -2244,13 +2381,37 @@ function persistOutMessage(
   sender: string,
   deviceId: string,
   kind = "text",
-  agentId = ""
+  agentId = "",
+  media?: { buffer?: Buffer; mime?: string; name?: string }
 ) {
   const now = new Date().toISOString();
+  const id = `msg_${Math.random().toString(36).slice(2, 10)}`;
+  let mediaPath = "";
+  let mediaMime = "";
+  let mediaName = "";
+  let mediaSize = 0;
+  // Simpan salinan media keluar (kupon/nota/form/foto) agar tampil di Inbox seperti WA/IG.
+  if (media?.buffer && media.buffer.length) {
+    try {
+      const fsSync = require("node:fs") as typeof import("node:fs");
+      const mime = String(media.mime || "application/octet-stream");
+      const ext =
+        (mime.split("/")[1] || "bin").split(";")[0].toLowerCase().replace(/[^a-z0-9]+/g, "").slice(0, 12) || "bin";
+      const filename = `${id}.${ext}`;
+      fsSync.mkdirSync(MESSAGE_MEDIA_DIR, { recursive: true });
+      fsSync.writeFileSync(path.join(MESSAGE_MEDIA_DIR, filename), media.buffer, { mode: 0o600 });
+      mediaPath = filename;
+      mediaMime = mime;
+      mediaName = media.name || filename;
+      mediaSize = media.buffer.length;
+    } catch {
+      /* media best-effort */
+    }
+  }
   db.prepare(
-    `INSERT INTO messages (id, conversation_id, direction, body, sender, kind, created_at, agent_id, device_id)
-     VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?)`
-  ).run(`msg_${Math.random().toString(36).slice(2, 10)}`, convoId, text, sender, kind, now, agentId || null, deviceId);
+    `INSERT INTO messages (id, conversation_id, direction, body, sender, kind, created_at, agent_id, device_id, media_path, media_mime, media_name, media_size)
+     VALUES (?, ?, 'out', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(id, convoId, text, sender, kind, now, agentId || null, deviceId, mediaPath, mediaMime, mediaName, mediaSize);
 }
 
 /** Indikator mengetik WA (best-effort). */
@@ -2380,7 +2541,11 @@ function detectEscalation(agent: Record<string, unknown>, body: string): boolean
   return false;
 }
 
-/** Cek aksi diizinkan (allowed_actions). Kosong = semua diizinkan. */
+/** Cek aksi diizinkan (allowed_actions). KOSONG = TIDAK ADA aksi yang diizinkan.
+ *  14 Okt 2026 (perintah Kapten): sebelumnya kosong = semua diizinkan — itu membuat
+ *  agent CS (iKiko, allowed_actions=[]) secara teknis boleh create_order DAN menerima
+ *  blok prompt SALES di system prompt. Sekarang whitelist eksplisit wajib ada.
+ *  Nevra = ["buat_order",...] → boleh order; iKiko = [] → tidak boleh apa-apa. */
 // Alias aksi: samakan nama aksi (Indonesia/Inggris) supaya pengecekan izin tidak gagal
 // (bug: form menyimpan "buat_order" tapi kode cek "create_order" -> order tidak pernah dibuat).
 const ACTION_ALIASES: Record<string, string[]> = {
@@ -2405,7 +2570,7 @@ function agentAllowsAction(agent: Record<string, unknown>, action: string): bool
   } catch {
     acts = [];
   }
-  if (!acts.length) return true;
+  if (!acts.length) return false;
   const allowed = new Set<string>();
   for (const a of acts) {
     allowed.add(a);

@@ -18,14 +18,14 @@ export async function GET(req: NextRequest) {
   const revenueRow = db
     .prepare(
       `SELECT COALESCE(SUM(total), 0) AS total, COUNT(*) AS c FROM orders
-       WHERE status = 'paid' AND paid_at >= ?`
+       WHERE paid_at IS NOT NULL AND paid_at >= ?`
     )
     .get(rangeStart) as { total: number; c: number };
 
   const prevRevenueRow = db
     .prepare(
       `SELECT COALESCE(SUM(total), 0) AS total FROM orders
-       WHERE status = 'paid' AND paid_at >= ? AND paid_at < ?`
+       WHERE paid_at IS NOT NULL AND paid_at >= ? AND paid_at < ?`
     )
     .get(prevRangeStart, rangeStart) as { total: number };
 
@@ -86,7 +86,7 @@ export async function GET(req: NextRequest) {
     const row = db
       .prepare(
         `SELECT COALESCE(SUM(total), 0) AS total, COUNT(*) AS c FROM orders
-         WHERE status = 'paid' AND paid_at >= ? AND paid_at < ?`
+         WHERE paid_at IS NOT NULL AND paid_at >= ? AND paid_at < ?`
       )
       .get(dayStart.toISOString(), dayEnd.toISOString()) as {
       total: number;

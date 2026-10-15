@@ -19,7 +19,7 @@ export async function GET(req: NextRequest) {
     .prepare(`SELECT COUNT(*) AS c FROM orders WHERE created_at >= ?`)
     .get(start) as { c: number };
   const paidRows = db
-    .prepare(`SELECT SUM(total) AS total, COUNT(*) AS c FROM orders WHERE status = 'paid' AND paid_at >= ?`)
+    .prepare(`SELECT SUM(total) AS total, COUNT(*) AS c FROM orders WHERE paid_at IS NOT NULL AND paid_at >= ?`)
     .get(start) as { total: number | null; c: number };
   const itemsRow = db
     .prepare(`SELECT COUNT(*) AS c FROM orders WHERE created_at >= ?`)
@@ -64,7 +64,7 @@ export async function GET(req: NextRequest) {
     const row = db
       .prepare(
         `SELECT COALESCE(SUM(total), 0) AS total, COUNT(*) AS c FROM orders
-         WHERE status = 'paid' AND paid_at >= ? AND paid_at < ?`
+         WHERE paid_at IS NOT NULL AND paid_at >= ? AND paid_at < ?`
       )
       .get(dayStart.toISOString(), dayEnd.toISOString()) as { total: number; c: number };
     revenue.push({

@@ -27,7 +27,7 @@ export async function GET(req: NextRequest) {
       .get(agentId) as { c: number }).c;
     const convertedOrders = (db
       .prepare(
-        `SELECT COUNT(*) AS c FROM orders WHERE assigned_agent_id = ? AND status = 'paid'`
+        `SELECT COUNT(*) AS c FROM orders WHERE assigned_agent_id = ? AND paid_at IS NOT NULL`
       )
       .get(agentId) as { c: number }).c;
 

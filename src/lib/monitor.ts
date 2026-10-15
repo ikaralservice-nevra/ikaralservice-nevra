@@ -45,6 +45,7 @@ export type MonitorEventType =
   | "daily_recap"
   | "form_komplain"
   | "form_komplain_diterima"
+  | "cs_handoff"
   | "new_incoming";
 
 export function monitorEvent(
