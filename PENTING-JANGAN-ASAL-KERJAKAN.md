@@ -4,6 +4,23 @@
 > PRODUKSI milik Kapten (Yanri) — WA agent penjualan (Nevra), CS (iKiko), IG autoreply,
 > kupon, stiker thermal, dan COD. Setiap perubahan harus presisi, ada backup, dan ada rollback.
 
+## 0. STATUS APLIKASI: PRIORITAS — MAINTENANCE PUN JANGAN ASAL SENTUH
+
+Aplikasi ini DITETAPKAN Kapten sebagai **prioritas tertinggi** dan **tidak boleh dikerjakan
+asal-asal** — termasuk pekerjaan perawatan/maintenance sekalipun.
+
+| Tindakan | Izin |
+|---|---|
+| Cek status/log/DB (read-only), pantau error | ✅ boleh tanpa izin |
+| Restart service, build, deploy, ubah kode/config/DB | ❌ WAJIB izin Kapten + backup + rollback |
+| "Maintenance ringan" (bersihkan cache, optimasi, dll) | ❌ WAJIB izin Kapten — jangan anggap remeh |
+| Update dependensi/package | ❌ WAJIB izin Kapten (risiko breaking change) |
+| Hapus data/pesan/device/order | ❌ WAJIB izin Kapten |
+| Mengubah prompt/aturan agent (Nevra/iKiko) | ❌ WAJIB izin Kapten |
+
+Prinsip: **jika menyentuh = mengubah = wajib izin Kapten terlebih dahulu.**
+Deteksi masalah → analisa → lapor → tunggu perintah. Tidak ada inisiatif mengubah tanpa izin.
+
 ---
 
 ## 1. STATUS TERKUNCI (16 Okt 2026, oleh King — Agent)
