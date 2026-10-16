@@ -25,7 +25,7 @@ import { monitorEvent } from "./monitor";
 import { emitRiskEvents, scanRiskSignals } from "./detect-risk";
 import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
-import { buildProdukPriceContext, resolveProdukForOrder, lookupProdukImage, fetchProdukImageBase64 } from "./produk-pricelist";
+import { buildProdukPriceContext, resolveProdukForOrder, searchProdukCatalog, lookupProdukImage, fetchProdukImageBase64 } from "./produk-pricelist";
 import { checkServiceArea, nearestStore, distanceLabel } from "./nevra-cod/geo";
 import { estimateOngkir } from "./nevra-cod/ongkir";
 import { buildOjolMessage } from "./nevra-cod/ojol";
@@ -2257,7 +2257,18 @@ async function maybeAutoReply(
         // 04 Okt 2026 (perintah Kapten): bila harga bersumber gudang ICIS dan produk
         // tidak ada di katalog internal, kirim foto dari gudang bila ada fotonya.
         if (!prod && String(agent.price_source ?? "catalog") === "produk") {
-          const imgUrl = lookupProdukImage(imgName);
+          let imgUrl = lookupProdukImage(imgName);
+          // 16 Okt 2026 (perintah Kapten): KONEKTOR LIVE — kalau foto belum ada di
+          // cache, cari katalog API fresh dulu supaya GAMBAR: selalu bisa terkirim.
+          if (!imgUrl) {
+            try {
+              const fresh = await searchProdukCatalog(imgName, 5, true);
+              const hit = fresh.find((p) => p.imageUrl);
+              if (hit?.imageUrl) imgUrl = hit.imageUrl;
+            } catch {
+              /* fallback aman */
+            }
+          }
           if (imgUrl) {
             const b64 = await fetchProdukImageBase64(imgUrl);
             if (b64) {
@@ -3515,17 +3526,48 @@ async function sendProductImage(
   const sock = sockets.get(deviceId);
   if (!sock) return false;
   try {
-    const buf = Buffer.from(String(imageBase64).replace(/^data:[^;]+;base64,/, ""), "base64");
+    let buf = Buffer.from(String(imageBase64).replace(/^data:[^;]+;base64,/, ""), "base64");
     if (!buf.length) return false;
-    await sock.sendMessage(jid, {
-      image: buf,
-      caption: caption.slice(0, 1000),
-    });
+    // 16 Okt 2026 (perintah Kapten): WA menolak webp/png/gif sebagai gambar biasa
+    // (webp dianggap stiker) — konversi ke JPEG dulu. Kalau konversi gagal,
+    // kirim buffer asli sebagai usaha terakhir.
+    try {
+      const mime = sniffImageMime(buf);
+      if (mime && mime !== "image/jpeg") {
+        const sharp = (await import("sharp")).default;
+        buf = await sharp(buf)
+          .rotate()
+          .resize({ width: 900, height: 900, fit: "inside", withoutEnlargement: true })
+          .jpeg({ quality: 82 })
+          .toBuffer();
+      }
+    } catch {
+      /* konversi opsional — tetap kirim buffer asli */
+    }
+    await withTimeout(sock.sendMessage(jid, { image: buf, caption: caption.slice(0, 1000) }), 20000);
     return true;
   } catch (e) {
     console.error(`[sendImage] ${jid} gagal:`, (e as Error).message);
+    // 16 Okt 2026: sama seperti kirim teks — socket half-open dipaksa tutup
+    // supaya auto-reconnect jalan, bukan diam setengah-mati.
+    try {
+      sock.end?.(new Error("kirim gambar gagal/timeout — paksa reconnect"));
+    } catch {
+      /* ignore */
+    }
     return false;
   }
+}
+
+/** Deteksi tipe gambar dari magic bytes (16 Okt 2026). */
+function sniffImageMime(buf: Buffer): string | null {
+  if (buf.length < 12) return null;
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return "image/gif";
+  if (buf.toString("latin1", 0, 4) === "RIFF" && buf.toString("latin1", 8, 12) === "WEBP") return "image/webp";
+  if (buf.toString("latin1", 4, 12) === "ftypavif" || buf.toString("latin1", 4, 12) === "ftypavis") return "image/avif";
+  return null;
 }
 
 /** Kembalikan id device yang socket-nya aktif, atau null. */

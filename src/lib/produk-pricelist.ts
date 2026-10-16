@@ -328,6 +328,14 @@ export function lookupProdukImage(name: string): string | null {
   for (const [key, url] of imageMap.entries()) {
     if (key.includes(n) || n.includes(key)) return url;
   }
+  // 16 Okt 2026 (perintah Kapten): fuzzy per-kata — nama di direktif GAMBAR AI
+  // jarang persis dengan nama produk API (panjang). Cocokkan semua kata kunci.
+  const words = n.split(/\s+/).filter((w) => w.length > 2);
+  if (words.length >= 2) {
+    for (const [key, url] of imageMap.entries()) {
+      if (words.every((w) => key.includes(w))) return url;
+    }
+  }
   return null;
 }
 
