@@ -156,6 +156,11 @@ export async function startQrSession(deviceId: string): Promise<string | null> {
       reconnectAttempts.delete(deviceId);
       setDeviceStatus(deviceId, "connected", true);
       logConnection(deviceId, "connect", "QR session connected");
+      // 16 Okt 2026 (perintah Kapten): setelah socket pulih, langsung cek pesan
+      // masuk yang terlewat saat outage — biar customer tidak menunggu lama.
+      setTimeout(() => {
+        runUnrepliedCatchUp(deviceId).catch(() => {});
+      }, 8000);
     }
     if (connection === "close") {
       clearQr(deviceId);
@@ -2729,6 +2734,23 @@ export function buildExtraContext(
     );
   }
 
+  // 16 Okt 2026 (perintah Kapten): ALAMAT TERSIMPAN — saat customer pesan lagi,
+  // SEBUTKAN alamat ini dan MINTA KONFIRMASI dulu sebelum membuat ORDER
+  // (alamat tidak boleh dipakai diam-diam; alamat baru dari customer menang).
+  const savedAddrRow = db
+    .prepare(`SELECT address, city FROM customers WHERE id = ?`)
+    .get(customerId) as { address?: string; city?: string } | undefined;
+  const savedAddr = String(savedAddrRow?.address ?? "").trim();
+  if (savedAddr) {
+    lines.push(
+      `ALAMAT TERSIMPAN customer: "${savedAddr}"` +
+        (String(savedAddrRow?.city ?? "").trim() ? `, ${String(savedAddrRow?.city).trim()}` : "") +
+        `. Jika customer mau memesan lagi, SEBUTKAN alamat ini dan MINTA KONFIRMASI dulu` +
+        ` (contoh natural: "alamatnya masih ${savedAddr} kan kak?") sebelum menulis ORDER.` +
+        ` Kalau customer mengoreksi atau memberi alamat baru, IKUTI alamat barunya.`
+    );
+  }
+
   // 08 Sep 2026: MEMORI JANGKA PANJANG customer — sapaan kerinduan utk pelanggan lama.
   const mem = db
     .prepare(
@@ -3657,6 +3679,136 @@ async function sendDailyRecapIfDue(db: ReturnType<typeof getDb>): Promise<void> 
   }
 }
 
+// ── WATCHDOG BALASAN TERLEWAT (16 Okt 2026, perintah Kapten) ────────────────
+// Pesan masuk yang belum dibalas >6 menit (mis. socket WA setengah-mati, AI
+// timeout, atau restart server) → diproses ulang otomatis. Anti-spam: maks 3x
+// percobaan per pesan dengan jeda 6 menit; maks 3 percakapan per tick. Kalau
+// device offline → paksa reconnect supaya jalur kirim pulih.
+const catchUpAttempts = new Map<string, { n: number; at: number }>();
+let catchUpRunning = false;
+
+async function runUnrepliedCatchUp(onlyDeviceId?: string): Promise<void> {
+  if (catchUpRunning) return;
+  catchUpRunning = true;
+  try {
+    const db = getDb();
+    const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    const minAgeMs = 6 * 60 * 1000;
+    const rows = db
+      .prepare(
+        `SELECT m.id AS mid, m.conversation_id AS convoId, m.device_id AS deviceId,
+                m.body AS body, m.created_at AS createdAt, c.customer_id AS customerId,
+                c.handoff AS handoff
+         FROM messages m
+         JOIN conversations c ON c.id = m.conversation_id
+         WHERE m.direction = 'in' AND m.created_at >= ?
+           AND m.rowid = (
+             SELECT MAX(m2.rowid) FROM messages m2
+             WHERE m2.conversation_id = m.conversation_id AND m2.direction = 'in'
+           )
+           ${onlyDeviceId ? "AND m.device_id = ?" : ""}
+         ORDER BY m.created_at ASC`
+      )
+      .all(...(onlyDeviceId ? [since, onlyDeviceId] : [since])) as {
+      mid: string;
+      convoId: string;
+      deviceId: string;
+      body: string;
+      createdAt: string;
+      customerId: string;
+      handoff: number;
+    }[];
+    let processed = 0;
+    for (const r of rows) {
+      if (processed >= 3) break;
+      try {
+        if (Number(r.handoff ?? 0) === 1) continue;
+        if (Date.now() - new Date(r.createdAt).getTime() < minAgeMs) continue;
+        // Ada balasan setelah pesan ini → sudah tertangani.
+        const replied = db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM messages WHERE conversation_id = ? AND direction = 'out' AND created_at > ?`
+          )
+          .get(r.convoId, r.createdAt) as { c: number };
+        if (Number(replied.c ?? 0) > 0) continue;
+        // Retry guard: maks 3x per pesan, jeda 6 menit antar percobaan.
+        const prev = catchUpAttempts.get(r.mid);
+        if (prev && (prev.n >= 3 || Date.now() - prev.at < minAgeMs)) continue;
+        catchUpAttempts.set(r.mid, { n: (prev?.n ?? 0) + 1, at: Date.now() });
+        // Bersihkan entri lama supaya map tidak membengkak.
+        if (catchUpAttempts.size > 500) {
+          for (const [k, v] of catchUpAttempts) {
+            if (Date.now() - v.at > 3 * 3600 * 1000) catchUpAttempts.delete(k);
+          }
+        }
+        const device = db
+          .prepare(`SELECT id, number, phone, ai_paused, status, paired, connection_type FROM devices WHERE id = ?`)
+          .get(r.deviceId) as
+          | { id: string; number?: string; phone?: string; ai_paused?: number; status?: string; paired?: number; connection_type?: string }
+          | undefined;
+        if (!device || Number(device.ai_paused ?? 0) === 1) continue;
+        // Hanya device WA QR — jangan sentuh jalur Instagram (modul terpisah).
+        if (String(device.connection_type ?? "qr") !== "qr") continue;
+        if (device.status !== "connected" || device.paired !== 1) {
+          // Socket mati → paksa reconnect; tick berikutnya akan coba balas.
+          try {
+            const sock = sockets.get(r.deviceId);
+            sock?.end?.(new Error("watchdog: device offline → paksa reconnect"));
+          } catch { /* ignore */ }
+          logAutoReply("catch-up-reconnect", r.convoId, r.body, r.deviceId);
+          continue;
+        }
+        const sock = sockets.get(r.deviceId);
+        if (!sock) continue;
+        // Agent aktif yang cocok dengan device ini.
+        const agents = db
+          .prepare(`SELECT * FROM ai_agents WHERE active = 1 ORDER BY created_at ASC`)
+          .all() as Record<string, unknown>[];
+        const devicePhone = normalizeWaNumber(String(device.number ?? device.phone ?? ""));
+        let agent: Record<string, unknown> | undefined;
+        for (const a of agents) {
+          let nums: string[] = [];
+          try {
+            nums = JSON.parse(String(a.wa_numbers ?? "[]"));
+          } catch {
+            nums = [];
+          }
+          if (!nums.length || nums.includes(devicePhone) || nums.includes(r.deviceId)) {
+            agent = a;
+            break;
+          }
+        }
+        if (!agent) continue;
+        if (!isWithinAgentSchedule(agent)) continue;
+        const customer = db
+          .prepare(`SELECT name, wa FROM customers WHERE id = ?`)
+          .get(r.customerId) as { name?: string; wa?: string } | undefined;
+        const wa = String(customer?.wa ?? "");
+        if (!wa) continue;
+        const jid = wa.startsWith("0") ? `62${wa.slice(1)}@s.whatsapp.net` : `${wa}@s.whatsapp.net`;
+        processed++;
+        logAutoReply("catch-up-reply", r.convoId, r.body, r.deviceId);
+        maybeAutoReply(
+          r.deviceId,
+          jid,
+          r.customerId,
+          r.convoId,
+          r.body,
+          String(customer?.name ?? "Pelanggan"),
+          { body: r.body, kind: "text" },
+          undefined
+        ).catch(() => {});
+      } catch {
+        /* per-row aman */
+      }
+    }
+  } catch {
+    /* watchdog aman */
+  } finally {
+    catchUpRunning = false;
+  }
+}
+
 export function startOrderFollowUpScheduler(): void {
   if (orderFollowUpStarted) return;
   orderFollowUpStarted = true;
@@ -3741,6 +3893,9 @@ export function startOrderFollowUpScheduler(): void {
         const cutoffLong = new Date(Date.now() - 90 * 86400000).toISOString();
         db.prepare(`DELETE FROM messages WHERE created_at <= ?`).run(cutoffLong);
       } catch { /* janitor aman */ }
+      // 4) WATCHDOG BALASAN TERLEWAT (16 Okt 2026, perintah Kapten): pesan masuk
+      //    tanpa balasan >6 menit diproses ulang otomatis (anti 7-jam-bisu).
+      void runUnrepliedCatchUp();
     } catch (e) {
       try {
         console.log(JSON.stringify({ level: 50, time: new Date().toISOString(), class: "orderFollowUp", action: "error", err: String(e) }));
