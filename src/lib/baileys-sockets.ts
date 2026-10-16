@@ -347,7 +347,7 @@ export async function startQrSession(deviceId: string): Promise<string | null> {
           } catch { /* notif opsional */ }
         } else {
           db.prepare(
-            `UPDATE conversations SET last_message = ?, last_message_at = ?, unread = unread + 1, status = 'unread', last_nudge_at = NULL WHERE id = ?`
+            `UPDATE conversations SET last_message = ?, last_message_at = ?, unread = unread + 1, status = 'unread', last_nudge_at = NULL, followup_stage = 0 WHERE id = ?`
           ).run(body, now, String(convo.id));
         }
         const messageId = `msg_${Math.random().toString(36).slice(2, 10)}`;
@@ -1569,6 +1569,62 @@ async function maybeAutoReply(
       }
     } catch { /* form opsional */ }
 
+    // 16 Okt 2026 (perintah Kapten): TANPA HANDOFF — Nevra tetap memegang sesi.
+    // Kalau sebelumnya Nevra menanyakan daerah customer untuk layanan service,
+    // jawaban daerah diproses di sini lalu Nevra LANGSUNG kirim nomor CS yang
+    // sesuai. Konteks percakapan tetap utuh (riwayat 20 pesan tetap terkirim).
+    {
+      let cTags: { type?: string; value?: string; at?: string }[] = [];
+      try {
+        cTags = JSON.parse(String(convo?.tags ?? "[]"));
+      } catch {
+        cTags = [];
+      }
+      if (cTags.some((t) => t.type === "pending_cs_area") && agentAllowsAction(agent, "create_order")) {
+        const bodyLow = body.toLowerCase();
+        const masArea = /\bmas\b|kawasan mas|renovasi/i.test(bodyLow);
+        const manadoArea = /manado|tondano|minahasa|sulut|bitung|kotamobagu|tomohon/i.test(bodyLow);
+        const paluArea = /palu|poso|donggala|parigi|sigi|sulteng|sulawesi tengah/i.test(bodyLow);
+        const svcAsk2 =
+          /(tracking|nota service|nomor nota|status servis|status service|status hp|kapan selesai|servis hp|service hp|perbaikan)/i.test(bodyLow) ||
+          !!extractServiceCode(body);
+        // Bukan jawaban daerah (customer ganti topik) → lepas tag, lanjut normal.
+        if (masArea || manadoArea || paluArea || !svcAsk2) {
+          cTags = cTags.filter((t) => t.type !== "pending_cs_area");
+          db.prepare(`UPDATE conversations SET tags = ? WHERE id = ?`).run(JSON.stringify(cTags), convoId);
+          if (masArea || manadoArea || paluArea) {
+            let csNum = "6281285000239";
+            let csText =
+              "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
+              "Silakan chat langsung ke wa.me/6281285000239 (CS iKARAL Palu), nanti dibantu detailnya 😊";
+            if (masArea) {
+              csNum = "6281355979791";
+              csText =
+                "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
+                "Silakan chat ke wa.me/6281355979791 (CS iKARAL Manado) ya — mohon maaf, cabang kawasan Mas sedang tutup sementara karena renovasi 🙏";
+            } else if (manadoArea && !paluArea) {
+              csNum = "6282188866188";
+              csText =
+                "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
+                "Silakan chat ke wa.me/6282188866188 (CS Apple Service Manado), nanti dibantu detailnya 😊";
+            }
+            const readyCs2 = await waitForDeviceConnected(deviceId, 5000);
+            if (readyCs2) {
+              const sentCs2 = await sendTextMessage(deviceId, fromJid, csText);
+              if (sentCs2) {
+                persistOutMessage(db, convoId, csText, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+                db.prepare(
+                  `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+                ).run(csText, new Date().toISOString(), convoId);
+                logAutoReply("cs-handoff", convoId, body, deviceId, csNum);
+              }
+            }
+            return;
+          }
+        }
+      }
+    }
+
     // Human handoff aktif → AI diam, manusia yang balas.
     if (Number(convo?.handoff ?? 0) === 1) return;
 
@@ -1726,6 +1782,7 @@ async function maybeAutoReply(
       if (svcAsk && !buyAsk) {
         const masArea = /\bmas\b|kawasan mas|renovasi/i.test(bodyLow);
         const manadoArea = /manado|tondano|minahasa|sulut|bitung|kotamobagu|tomohon/i.test(bodyLow);
+        const paluArea = /palu|poso|donggala|parigi|sigi|sulteng|sulawesi tengah/i.test(bodyLow);
         let csNum = "6281285000239";
         let csText =
           "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
@@ -1735,11 +1792,38 @@ async function maybeAutoReply(
           csText =
             "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
             "Silakan chat ke wa.me/6281355979791 (CS iKARAL Manado) ya — mohon maaf, cabang kawasan Mas sedang tutup sementara karena renovasi 🙏";
-        } else if (manadoArea) {
+        } else if (manadoArea && !paluArea) {
           csNum = "6282188866188";
           csText =
             "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
             "Silakan chat ke wa.me/6282188866188 (CS Apple Service Manado), nanti dibantu detailnya 😊";
+        }
+        // 16 Okt 2026 (perintah Kapten): daerah belum jelas dari pesan → Nevra
+        // TANYA dulu (TANPA handoff — sesi tetap di Nevra, konteks utuh).
+        // Jawaban daerah diproses blok pending_cs_area di awal maybeAutoReply.
+        if (!masArea && !manadoArea && !paluArea) {
+          const askArea =
+            "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
+            "Boleh info dulu kakak sekarang di daerah/kota mana? Biar saya arahkan ke nomor CS yang paling dekat 😊";
+          const readyAsk = await waitForDeviceConnected(deviceId, 5000);
+          if (readyAsk) {
+            const sentAsk = await sendTextMessage(deviceId, fromJid, askArea);
+            if (sentAsk) {
+              persistOutMessage(db, convoId, askArea, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+              let cTags: { type?: string; value?: string; at?: string }[] = [];
+              try {
+                cTags = JSON.parse(String(convo?.tags ?? "[]"));
+              } catch {
+                cTags = [];
+              }
+              cTags = cTags.filter((t) => t.type !== "pending_cs_area");
+              cTags.push({ type: "pending_cs_area", at: new Date().toISOString() });
+              db.prepare(
+                `UPDATE conversations SET tags = ?, last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+              ).run(JSON.stringify(cTags), askArea, new Date().toISOString(), convoId);
+            }
+          }
+          return;
         }
         const readyCs = await waitForDeviceConnected(deviceId, 5000);
         if (readyCs) {
@@ -3348,6 +3432,137 @@ export async function runFollowUpLoop(): Promise<void> {
 }
 
 // ── Pengiriman pesan nyata via socket Baileys (21 Agu 2026) ────────────────
+
+/** FOLLOW-UP BERJENJANG SALES (16 Okt 2026, perintah Kapten): percakapan sales
+ *  (Nevra) yang sudah dibalas AI tapi customer diam → follow-up #2 setelah
+ *  50–90 menit, lalu follow-up #3 keesokan harinya (16–22 jam). Nudge cepat
+ *  45 detik tetap di runNudgeLoop. Anti-spam: stage berjalan 0→1→2, reset
+ *  ke 0 saat customer balas. TANPA handoff — konteks riwayat tetap terkirim. */
+export async function runSalesTieredFollowUp(): Promise<void> {
+  try {
+    const db = getDb();
+    if (isRestHour()) return;
+    const nowMs = Date.now();
+    const stage0From = new Date(nowMs - 90 * 60 * 1000).toISOString();
+    const stage0To = new Date(nowMs - 50 * 60 * 1000).toISOString();
+    const stage1From = new Date(nowMs - 22 * 3600 * 1000).toISOString();
+    const stage1To = new Date(nowMs - 16 * 3600 * 1000).toISOString();
+    const candidates = db
+      .prepare(
+        `SELECT * FROM conversations
+         WHERE status IN ('replied', 'read')
+           AND handoff = 0
+           AND (
+             (followup_stage = 0 AND last_message_at > ? AND last_message_at <= ?) OR
+             (followup_stage = 1 AND last_message_at > ? AND last_message_at <= ?)
+           )
+         ORDER BY last_message_at ASC LIMIT 15`
+      )
+      .all(stage0From, stage0To, stage1From, stage1To) as Record<string, unknown>[];
+    for (const convo of candidates) {
+      try {
+        const last = db
+          .prepare(`SELECT direction FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1`)
+          .get(String(convo.id)) as { direction: string } | undefined;
+        if (!last || last.direction !== "out") continue;
+        const device = db
+          .prepare(`SELECT * FROM devices WHERE id = ?`)
+          .get(String(convo.device_id)) as
+          | { number?: string; phone?: string; ai_paused?: number; status?: string; paired?: number }
+          | undefined;
+        if (!device || Number(device.ai_paused ?? 0) === 1) continue;
+        if (device.status !== "connected" || device.paired !== 1) continue;
+        const sock = sockets.get(String(convo.device_id));
+        if (!sock) continue;
+        const agents = db
+          .prepare(`SELECT * FROM ai_agents WHERE active = 1 ORDER BY created_at ASC`)
+          .all() as Record<string, unknown>[];
+        const devicePhone = normalizeWaNumber(String(device?.number ?? device?.phone ?? ""));
+        let agent: Record<string, unknown> | undefined;
+        for (const a of agents) {
+          let nums: string[] = [];
+          try {
+            nums = JSON.parse(String(a.wa_numbers ?? "[]"));
+          } catch {
+            nums = [];
+          }
+          if (!nums.length || nums.includes(devicePhone) || nums.includes(String(convo.device_id))) {
+            agent = a;
+            break;
+          }
+        }
+        if (!agent) continue;
+        let acts: string[] = [];
+        try {
+          acts = JSON.parse(String(agent.allowed_actions ?? "[]"));
+        } catch {
+          acts = [];
+        }
+        if (!acts.includes("buat_order") && !acts.includes("create_order")) continue;
+        if (!isWithinAgentSchedule(agent)) continue;
+        // Order aktif → sudah di-follow-up loop order (jangan dobel).
+        const oc = db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM orders WHERE customer_id = ? AND status IN ('created','pending_payment')`
+          )
+          .get(String(convo.customer_id)) as { c: number };
+        if (Number(oc.c ?? 0) > 0) continue;
+        // Jangan ganggu customer yang marah.
+        const recent = db
+          .prepare(
+            `SELECT body FROM messages WHERE conversation_id = ? AND direction = 'in' ORDER BY rowid DESC LIMIT 6`
+          )
+          .all(String(convo.id)) as { body: string }[];
+        const joined = recent.map((r) => String(r.body ?? "")).join(" ").toLowerCase();
+        if (/komplain|penipu|nipu|scam|kecewa|refund|marah|tolol|bodoh/.test(joined)) continue;
+        const customer = db
+          .prepare(`SELECT name, wa FROM customers WHERE id = ?`)
+          .get(String(convo.customer_id)) as { name?: string; wa?: string } | undefined;
+        const wa = String(customer?.wa ?? "");
+        if (!wa) continue;
+        const jid = wa.startsWith("0") ? `62${wa.slice(1)}@s.whatsapp.net` : `${wa}@s.whatsapp.net`;
+        const stage = Number(convo.followup_stage ?? 0);
+        const prompt = stage === 0
+          ? "Pelanggan belum membalas sejak sekitar 1 jam. Kirim SATU follow-up natural & lembut seperti sales WA asli (maks 2 kalimat): sebut nama, tanyakan kabar/progress minatnya, atau tawarkan bantuan lanjutan — variatif, jangan template berulang, tanpa emoji berlebihan."
+          : "Sudah sehari pelanggan tidak membalas. Kirim SATU follow-up terakhir yang natural & sopan seperti sales WA asli (maks 2 kalimat): kabari bahwa produknya masih tersedia / siap dibantu, tanpa memaksa. Tanpa emoji berlebihan.";
+        const historyRows = db
+          .prepare(
+            `SELECT direction, body FROM messages WHERE conversation_id = ? AND created_at >= datetime('now', '-1 day') ORDER BY rowid DESC LIMIT 8`
+          )
+          .all(String(convo.id)) as { direction: string; body: string }[];
+        const history: ChatHistoryItem[] = historyRows
+          .reverse()
+          .map((r) => ({
+            role: r.direction === "out" ? ("assistant" as const) : ("user" as const),
+            content: String(r.body),
+          }));
+        const provider = String(agent.provider ?? "deepseek") as AiProviderId;
+        const model = String(agent.model ?? "").trim() || providerModels(provider)[0];
+        const system = buildAgentSystemPrompt(
+          agent,
+          String(customer?.name ?? "Pelanggan"),
+          buildExtraContext(db, agent, "", String(convo.customer_id))
+        );
+        const reply = await callChat(provider, model, system, prompt, 200, 0.7, history).catch(() => null);
+        const text = reply ? String(reply).trim() : "";
+        if (!text) continue;
+        const sent = await sendTextMessage(String(convo.device_id), jid, text);
+        if (sent) {
+          const now = new Date().toISOString();
+          persistOutMessage(db, String(convo.id), text, String(agent.name ?? "AI"), String(convo.device_id), "text", String(agent.id ?? ""));
+          db.prepare(
+            `UPDATE conversations SET followup_stage = ?, last_followup_at = ?, last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+          ).run(stage + 1, now, text, now, String(convo.id));
+          console.log(`[sales-followup] stage ${stage + 1} terkirim ke ${wa} (${String(convo.id)})`);
+        }
+      } catch {
+        /* per-convo */
+      }
+    }
+  } catch {
+    /* loop aman */
+  }
+}
 
 /** Jam istirahat pelanggan (21:00–08:00 WITA = 13:00–24:00 UTC). Di luar jam ini
  *  follow-up cepat (nudge) tidak dikirim — hormati waktu tidur pelanggan. */

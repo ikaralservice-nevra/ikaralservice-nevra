@@ -8,7 +8,7 @@ export async function register() {
     const { initDb } = await import("@/lib/init");
     initDb();
     const { getDb } = await import("@/lib/db");
-    const { startQrSession, runFollowUpLoop, runNudgeLoop } = await import("@/lib/baileys-sockets");
+    const { startQrSession, runFollowUpLoop, runNudgeLoop, runSalesTieredFollowUp } = await import("@/lib/baileys-sockets");
     const db = getDb();
     const devices = db
       .prepare(`SELECT id FROM devices WHERE (paired = 1 OR status = 'connecting') AND (connection_type IS NULL OR connection_type != 'instagram')`)
@@ -28,6 +28,8 @@ export async function register() {
     // yang diam >24 jam. unref() agar tidak menahan proses shutdown.
     const t = setInterval(() => {
       void runFollowUpLoop().catch(() => {});
+      // 16 Okt 2026 (perintah Kapten): follow-up berjenjang sales (1 jam + besok).
+      void runSalesTieredFollowUp().catch(() => {});
     }, 20 * 60 * 1000);
     if (typeof t.unref === "function") t.unref();
     console.log("[boot] follow-up loop aktif (interval 20 menit)");

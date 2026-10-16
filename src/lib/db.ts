@@ -396,6 +396,9 @@ export function ensureSchema() {
   // out-of-hours reply, SOP penjualan agent (dock sync).
   addColumnIfMissing(conn, "products", "variant_group", "variant_group TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "conversations", "ooo_replied_at", "ooo_replied_at TEXT");
+  // 16 Okt 2026 (perintah Kapten): follow-up berjenjang sales — 0=belum, 1=udah
+  // follow-up 1 jam, 2=udah follow-up besok. Reset ke 0 saat customer balas.
+  addColumnIfMissing(conn, "conversations", "followup_stage", "followup_stage INTEGER NOT NULL DEFAULT 0");
   addColumnIfMissing(conn, "ai_agents", "sales_sop", "sales_sop TEXT NOT NULL DEFAULT ''");
   // 30 Agu 2026: identitas toko per agent (alamat WAJIB) + media & link agent
   // (bisa dikirim ke customer vs hanya dipelajari) + routing handoff antar agent.

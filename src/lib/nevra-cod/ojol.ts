@@ -3,7 +3,7 @@
 // Link publik diverifikasi 9 Okt 2026 (gojek.com → 200, taximaxim.com → 200).
 
 export interface OjolOption {
-  id: "gojek" | "maxim";
+  id: "gojek" | "grab" | "maxim";
   label: string; // tampilan ke customer
   url: string; // link yang dikirim (HTTPS — WA hanya andal buka https)
   appScheme: string; // skema app (untuk tombol "buka aplikasi" bila dipakai webview)
@@ -17,6 +17,13 @@ export const OJOL_OPTIONS: OjolOption[] = [
     url: "https://www.gojek.com/id-id/gosend/",
     appScheme: "gojek://",
     note: "Buka Gojek → pilih GoSend → titik ambil di alamat toko.",
+  },
+  {
+    id: "grab",
+    label: "Grab / GrabExpress",
+    url: "https://grab.com/id/express/",
+    appScheme: "grab://",
+    note: "Buka Grab → pilih GrabExpress → titik ambil di alamat toko.",
   },
   {
     id: "maxim",
@@ -48,7 +55,7 @@ export function buildOjolMessage(ctx: OjolPickupContext): string {
     `${ctx.storeAddress}`,
     `🗺 Peta toko: ${gmaps}`,
     ``,
-    `Caranya: buka aplikasi OJOL → pilih layanan kirim/penjemputan barang → masukkan alamat ambil di atas → antar ke alamat kakak.`,
+    `Caranya: klik salah satu link di atas — kalau aplikasi OJOL sudah terpasang di HP, linknya otomatis langsung membuka aplikasinya ya kak 🙏 Lalu pilih layanan kirim/penjemputan barang → masukkan alamat ambil di atas → antar ke alamat kakak.`,
     `Kurir membayar barang ke toko kami (tunai), lalu kakak membayar ke kurir saat barang diterima (COD).`,
     ``,
     `Setelah pesanan ojol dibuat, kirimkan screenshot/bukti pesanannya ya kak 🙏`,
