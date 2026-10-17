@@ -130,7 +130,10 @@ export async function searchProdukCatalog(q: string, limit = 15, fresh = false):
   const cacheKey = String(q ?? "").trim().toLowerCase();
   const cached = queryCache.get(cacheKey);
   if (!fresh && cached && Date.now() - cached.at < CACHE_MS) return cached.items;
-  const json = await apiGet(`/api/v1/public/search?q=${encodeURIComponent(q)}&limit=${limit}`);
+  // 17 Okt 2026 (perintah Kapten): includeNoImage + includeMaster — agent wajib melihat
+  // SEMUA barang yang relevan (termasuk barang tanpa foto & barang Master Data Barang),
+  // supaya tidak pernah menjawab "kosong" padahal barangnya ada.
+  const json = await apiGet(`/api/v1/public/search?q=${encodeURIComponent(q)}&limit=${limit}&includeNoImage=true&includeMaster=true`);
   const items = normalizeProduk(json, true);
   queryCache.set(cacheKey, { at: Date.now(), items });
   for (const it of items) {
@@ -151,7 +154,7 @@ const API_INTENT_STOP = new Set([
   "apakah", "bisa", "boleh", "coba", "maksud", "maaf", "salah", "iya", "ok", "oke", "cod", "lihat", "lihatkan", "kirim", "gambar", "foto", "nya", "yang", "untuk", "dan",
   "dengan", "ada", "tidak", "merk", "merek", "brand", "produk", "barang", "saja", "dulu", "nih", "sudah", "udah", "saya",
   // 14 Okt 2026 (fix pencarian): basa-basi & singkatan umum — jangan sampai ikut jadi query API.
-  "mw", "ta", "tanya", "brp", "brpa", "dgn", "dng", "utk", "yg", "sy", "sya", "bs", "bsa", "gmn",
+  "mw", "ta", "tanya", "tny", "tnya", "nanya", "nyk", "mnta", "donk", "dunk", "brp", "brpa", "dgn", "dng", "utk", "yg", "sy", "sya", "bs", "bsa", "gmn",
   "gimana", "klo", "kalo", "kalau", "msh", "msih", "masi", "masih", "tdk", "ga", "gak", "ngga", "nggak",
   "engga", "bgt", "banget", "sdh", "blm", "belum", "udh", "dah", "deh", "sih", "lah", "kah", "kok",
   "pasang", "sekalian", "mohon", "kk", "dek", "mas", "mbak", "pak", "om", "tante", "semua", "apa",
@@ -164,6 +167,11 @@ const API_PRODUCT_TYPES = new Set([
 ]);
 const API_SPELLING: Record<string, string> = {
   battrey: "battery", batrey: "battery", batterai: "battery", batrai: "battery", batre: "battery",
+  batery: "battery", bateray: "battery", batrei: "battery",
+  // 17 Okt 2026 (fix salah ketik charger — sering jadi penyebab pencarian kosong)
+  cahrger: "charger", carjer: "charger", chager: "charger", chrger: "charger", charge: "charger",
+  casan: "charger", cas: "charger", chargeran: "charger", chas: "charger",
+  adaptor: "adapter",
 };
 const API_BRANDS = new Set(["xiaomi", "redmi", "poco", "vivo", "oppo", "samsung", "realme", "infinix", "tecno", "itel", "nokia", "asus", "huawei", "honor", "iphone", "ipad", "macbook", "apple", "bt"]);
 
@@ -188,6 +196,10 @@ function produkQueries(texts: string[]): string[] {
     // Abaikan kalimat basa-basi/follow-up ("boleh lihat fotonya?", "maksud saya", "COD bisa?");
     // hanya cari jika ada tipe produk, merek, atau token model/SKU.
     if (!words.some((w) => API_PRODUCT_TYPES.has(w) || API_BRANDS.has(w) || /\d/.test(w))) continue;
+    // 17 Okt 2026 (perintah Kapten): frasa UTUH dgn kata tipe produk diikutkan lebih dulu
+    // ("charger iphone" harus ketemu, bukan dipecah jadi "iphone" saja) — perbaikan kasus
+    // agent menjawab "kosong" padahal barangnya ada di katalog/master.
+    pushQ(words.slice(0, 5).join(" "));
     // Buang kata kategori agar frasa makin cocok: "baterai Vivo S1 Pro" → "vivo s1 pro".
     const identity = words.filter((w) => !API_PRODUCT_TYPES.has(w));
     const anchor = identity.length ? identity : words;
@@ -197,7 +209,6 @@ function produkQueries(texts: string[]): string[] {
     pushQ(anchor.slice(0, 4).join(" "));
     pushQ(anchor.slice(0, 3).join(" "));
     pushQ(anchor.slice(0, 2).join(" "));
-    pushQ(anchor.slice(2, 5).join(" "));
     pushQ(anchor.slice(-3).join(" "));
     pushQ(anchor.slice(-2).join(" "));
     // Cadangan terakhir: merek saja (hasil luas bila frasa spesifik tidak menemukan apa pun).
@@ -218,6 +229,38 @@ function dedupe(items: ProdukItem[]): ProdukItem[] {
     out.push(it);
   }
   return out;
+}
+
+/** Kata kunci alternatif (fungsi sama) dari pesan customer: tipe produk dulu, lalu merek. */
+function produkAlternativeQueries(texts: string[]): string[] {
+  const types: string[] = [];
+  const brands: string[] = [];
+  for (const raw of texts) {
+    const words = String(raw ?? "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter(Boolean);
+    for (const w of words) {
+      const simple = w.replace(/(?:nya|kah|kan)$/i, "");
+      const fixed = API_SPELLING[simple] ?? simple;
+      if (API_PRODUCT_TYPES.has(fixed) && !types.includes(fixed)) types.push(fixed);
+      else if (API_BRANDS.has(fixed) && !brands.includes(fixed)) brands.push(fixed);
+    }
+  }
+  return [...types, ...brands].slice(0, 3);
+}
+
+/** 17 Okt 2026: barang pengganti (fungsi sama) yang ready — untuk anti-jawaban-kosong. */
+export async function searchProdukAlternatives(texts: string[], limit = 3): Promise<ProdukItem[]> {
+  try {
+    const altQueries = produkAlternativeQueries(texts);
+    if (!altQueries.length) return [];
+    const altSets = await Promise.all(altQueries.map((q) => searchProdukCatalog(q, 10, true)));
+    return dedupe(altSets.flat()).filter((it) => it.stockKnown && it.stock > 0).slice(0, limit);
+  } catch {
+    return [];
+  }
 }
 
 /** Bangun konteks hanya dari hasil API `/search`; selalu tampilkan stok 0/unknown secara eksplisit. */
@@ -244,11 +287,22 @@ export async function buildProdukPriceContext(body: string, recentBodies: string
   } catch {
     list = [];
   }
+
+  // 17 Okt 2026 (perintah Kapten): agent TIDAK BOLEH balas "kosong" tanpa tawaran.
+  // Bila tidak ada hasil ATAU semua hasil stok 0 → cari barang fungsi sama yang ready.
+  const hasReady = list.some((it) => it.stockKnown && it.stock > 0);
+  const alternatives = hasReady ? [] : await searchProdukAlternatives([body, ...recentBodies], 6);
+  const altBlock = alternatives.length
+    ? `\nALTERNATIF FUNGSI SAMA YANG READY (stok > 0):\n` +
+      alternatives.map((it) => `- ${it.name} — ${it.formattedPrice} — stok ${it.stock} pcs (ready)${it.imageUrl ? " — foto siap dikirim" : " — tanpa foto"}`).join("\n") +
+      `\nWAJIB: bila barang yang dicari kosong/tidak ketemu, JANGAN pernah balas hanya "kosong" — tawarkan dulu alternatif di atas yang fungsinya sama (bilang natural, tanpa kata "katalog"/"sistem"), baru minta tipe/model lebih lengkap bila perlu.`
+    : "";
+
   if (!list.length) {
     return (
-      `DATA STOK INTERNAL (istilah ini hanya untukmu — JANGAN pernah diucapkan ke pelanggan): tidak ada hasil untuk pencarian \"${lastQuery}\". ` +
-      `Jangan gunakan data lokal, ingatan, atau pesan lama untuk menyatakan harga/stok. Sampaikan ke pelanggan dengan bahasa toko biasa (contoh: "untuk tipe itu belum ada stoknya kak 🙏") — jangan menyebut kata "katalog", "sistem", atau "verifikasi". ` +
-      `Minta model/nama yang lebih tepat. Jangan buat ORDER.`
+      `DATA STOK INTERNAL (istilah ini hanya untukmu — JANGAN pernah diucapkan ke pelanggan): tidak ada hasil untuk pencarian "${lastQuery}". ` +
+      `Jangan gunakan data lokal, ingatan, atau pesan lama untuk menyatakan harga/stok. JANGAN menjawab hanya "kosong/tidak ada" — tawarkan barang lain yang fungsinya sama dari daftar ALTERNATIF di bawah (yang ready), atau minta tipe/model yang lebih lengkap sambil menawarkan alternatif. Jangan buat ORDER.` +
+      altBlock
     );
   }
   const lines = list.slice(0, 20).map((it) => {
@@ -262,8 +316,10 @@ export async function buildProdukPriceContext(body: string, recentBodies: string
   return (
     `DATA STOK INTERNAL (satu-satunya sumber nama, foto, stok, dan harga jual — istilah ini JANGAN diucapkan ke pelanggan). ` +
     `Gunakan hanya nilai berikut. Stok 0 = jangan sebut ready, jangan buat ORDER; tawarkan hanya alternatif yang stoknya >0 (bilang natural: "lagi kosong kak"). ` +
+    (hasReady ? "" : "Tidak ada hasil yang ready di daftar ini — WAJIB tawarkan ALTERNATIF di bawah. ") +
     `JANGAN menunda respons dengan janji pengecekan manual; jawab singkat dengan bahasa toko santai:\n` +
-    lines.join("\n")
+    lines.join("\n") +
+    altBlock
   );
 }
 

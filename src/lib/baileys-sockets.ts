@@ -25,7 +25,7 @@ import { monitorEvent } from "./monitor";
 import { emitRiskEvents, scanRiskSignals } from "./detect-risk";
 import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
-import { buildProdukPriceContext, resolveProdukForOrder, searchProdukCatalog, lookupProdukImage, fetchProdukImageBase64 } from "./produk-pricelist";
+import { buildProdukPriceContext, resolveProdukForOrder, searchProdukCatalog, lookupProdukImage, fetchProdukImageBase64, searchProdukAlternatives } from "./produk-pricelist";
 import { checkServiceArea, nearestStore, distanceLabel } from "./nevra-cod/geo";
 import { estimateOngkir } from "./nevra-cod/ongkir";
 import { buildOjolMessage } from "./nevra-cod/ojol";
@@ -2982,8 +2982,13 @@ async function tryCreateOrderFromAi(
     // Order harus divalidasi ulang dengan stok/harga LIVE dari API, bukan snapshot lokal.
     const live = await resolveProdukForOrder(name);
     if (!live) {
+      // 17 Okt 2026 (perintah Kapten): jangan balas kosong — tawarkan barang fungsi sama.
+      const alts = await searchProdukAlternatives([name], 3);
+      const altText = alts.length
+        ? ` Sementara ini yang ready & fungsinya mirip: ${alts.map((a) => `${a.name} (${a.formattedPrice})`).join(", ")}.`
+        : "";
       return {
-        msg: `Maaf kak, untuk tipe/model itu belum ada di list kami 🙏 Boleh sebutkan tipe/model yang lebih lengkap? Siapa tahu saya bisa carikan alternatifnya.`,
+        msg: `Maaf kak, untuk tipe/model itu belum ada di list kami 🙏${altText} Boleh sebutkan tipe/model yang lebih lengkap ya kak, biar saya carikan yang paling pas.`,
         orderId: null,
       };
     }
@@ -2994,8 +2999,12 @@ async function tryCreateOrderFromAi(
       };
     }
     if (live.stock <= 0) {
+      const alts = await searchProdukAlternatives([name], 3);
+      const altText = alts.length
+        ? ` Yang ready & fungsinya mirip: ${alts.map((a) => `${a.name} (${a.formattedPrice})`).join(", ")}.`
+        : "";
       return {
-        msg: `Maaf kak, stok ${live.name} lagi kosong 🙏 Kalau mau, saya bantu carikan alternatif yang ready ya kak.`,
+        msg: `Maaf kak, stok ${live.name} lagi kosong 🙏${altText} Mau saya bantu pilihkan yang lain?`,
         orderId: null,
       };
     }
@@ -3251,7 +3260,7 @@ export function buildAgentSystemPrompt(
   if (canOrder) {
     parts.push(
       `Customer saat ini: ${customerName}. Aturan bisnis (SALES — hanya utk agent penjualan):
-SUMBER DATA PRODUK (WAJIB): nama barang, foto, stok, dan harga jual hanya dari DATA STOK INTERNAL yang disertakan di konteks (istilah internal — JANGAN diucapkan ke pelanggan). Abaikan master data lokal, memory harga, dan chat lama untuk stok/harga saat ini. Jika stok 0, bilang natural ("lagi kosong kak 🙏") dan JANGAN tulis ORDER; tawarkan hanya alternatif yang stoknya >0. Jangan mengklaim stok menipis/ready tanpa angka. JANGAN menunda respons dengan janji pengecekan stok manual atau menahan percakapan. Jika tidak ada hasil, sampaikan singkat & natural ("untuk tipe itu belum ada stoknya kak 🙏"); minta tipe/model lengkap atau tawarkan alternatif yang tersedia. Jika stok tidak jelas, jangan tebak dan jangan buat ORDER.
+SUMBER DATA PRODUK (WAJIB): nama barang, foto, stok, dan harga jual hanya dari DATA STOK INTERNAL yang disertakan di konteks (istilah internal — JANGAN diucapkan ke pelanggan). Abaikan master data lokal, memory harga, dan chat lama untuk stok/harga saat ini. Jika stok 0, bilang natural ("lagi kosong kak 🙏") dan JANGAN tulis ORDER; tawarkan hanya alternatif yang stoknya >0. Jangan mengklaim stok menipis/ready tanpa angka. JANGAN menunda respons dengan janji pengecekan stok manual atau menahan percakapan. ATURAN ANTI-JAWAB-KOSONG (17 Okt 2026, WAJIB): JANGAN pernah membalas hanya "kosong" / "belum ada" / "tidak ada" tanpa tawaran — bila barang yang dicari tidak ada hasil atau stoknya 0, WAJIB langsung tawarkan barang lain yang FUNGSINYA SAMA dari DATA STOK INTERNAL/ALTERNATIF yang stoknya >0 (contoh: "untuk charger iPhone sedang kosong kak, tapi ada adapter 20W original yang cocok untuk iPhone — mau saya kirimkan fotonya?"), baru minta tipe/model lebih lengkap bila perlu. Jika stok tidak jelas, jangan tebak dan jangan buat ORDER.
 PEMBAYARAN: toko ini pakai COD — pelanggan bayar saat barang diterima dari kurir ojol. JANGAN PERNAH minta transfer/bayar di muka.
 PENAWARAN: alternatif/aksesori hanya boleh ditawarkan jika nama, harga, dan stoknya muncul di data stok internal serta stok >0. Jangan membuat produk, harga, stok, promo, atau klaim popularitas sendiri; jangan menawarkan jasa/service lewat agent sales.
 ${dataAccess.product_media ? "GAMBAR PRODUK: foto hanya dari data stok internal. TAWARKAN foto secara natural saat membahas barang ('mau saya kirimkan fotonya kak?'); jika customer minta/setuju dan fotonya tersedia, tulis GAMBAR: <nama produk persis dari data> pada baris tersendiri walau stok 0; jika stok 0, jelaskan foto hanya sebagai referensi dan barang sedang kosong. Sistem mengirim fotonya otomatis. Jangan memakai foto lokal. Jangan menyebut istilah teknis (API/katalog/sistem) ke pelanggan." : "FOTO PRODUK: scope foto nonaktif. Jangan meminta atau menjanjikan pengiriman foto produk."}
