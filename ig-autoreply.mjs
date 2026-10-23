@@ -719,7 +719,7 @@ async function followUpPass() {
   if (!(String(AGENT.allow_outside_hours) === "true" || !outsideHours())) return;
   const now = Date.now();
   const rows = db.prepare(`
-    SELECT m.id AS out_id, m.conversation_id, m.created_at, m.body AS out_body,
+    SELECT m.id AS out_id, m.rowid AS out_rid, m.conversation_id, m.created_at, m.body AS out_body,
            c.name AS customer_name, c.wa AS customer_wa,
            conv.handoff AS handoff, d.ai_paused AS ai_paused,
            (SELECT COUNT(*) FROM messages x WHERE x.conversation_id=m.conversation_id
@@ -752,6 +752,16 @@ async function followUpPass() {
     const fuActive = !!r.fu_out && !r.fu_reset; // sudah pernah FU & belum reset
     if (!fuActive) {
       if (ageSec >= FOLLOWUP_MIN_SEC && ageSec <= FOLLOWUP_MAX_SEC) {
+        // 23 Okt 2026 (audit King): guard anti-sela — re-check sesaat sebelum kirim.
+        // Pelanggan bisa saja baru membalas (bridge meng-insert beberapa detik
+        // setelah created_at pesan), dan operator manusia bisa sedang melayani
+        // lewat HP di percakapan yang sama. Jangan nyela keduanya.
+        const late = db.prepare(`SELECT COUNT(*) c FROM messages
+            WHERE conversation_id = ? AND direction='in' AND rowid > ?`).get(r.conversation_id, r.out_rid).c;
+        const humanActive = db.prepare(`SELECT COUNT(*) c FROM messages
+            WHERE conversation_id = ? AND direction='out' AND id LIKE 'igm_%'
+              AND created_at >= ?`).get(r.conversation_id, new Date(now - 120_000).toISOString()).c;
+        if (late > 0 || humanActive > 0) continue;
         const fu = `${greet}masih di sana? Kalau ada yang mau ditanyakan soal HP-nya, aku bantu ya 😊`;
         const sent = await sendIg(String(r.customer_wa || ""), fu);
         if (sent.ok) {
