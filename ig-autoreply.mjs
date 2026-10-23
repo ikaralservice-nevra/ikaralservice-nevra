@@ -804,6 +804,85 @@ function outsideHours() {
   }
 }
 
+/* ─────────── FLUSH DRAFT LUAR JAM BUKA (23 Okt 2026, perintah Kapten) ───────────
+ * Masalah: pesan yang masuk di luar jam buka hanya disimpan sebagai DRAFT
+ * (status 'draft') dan TIDAK PERNAH dikirim ulang saat toko buka -> pelanggan
+ * menunggu berjam-jam tanpa balasan (insiden @giitaw_ 23 Okt 2026).
+ * Perbaikan: saat jam buka, draft yang masih relevan otomatis dikirim.
+ * Syarat aman (anti-basi & anti-spam):
+ *   1. status='draft', mode=send, dan pesan IN berumur maks AUTO_REPLY_FLUSH_MAX_AGE_H jam
+ *   2. TIDAK ada pesan IN lebih baru di percakapan sama (konteks sudah berubah)
+ *   3. TIDAK ada pesan OUT setelah draft dibuat (belum dibalas AI/manual/follow-up)
+ *   4. percakapan tidak handoff & device tidak ai_paused
+ *   5. sekarang dalam jam buka toko
+ * Draft yang gagal syarat (2)/(3) ditandai 'superseded'; yang terlalu tua
+ * dibiarkan 'draft' agar bisa ditangani manual oleh admin.
+ */
+const FLUSH_MAX_AGE_JAM = Number(process.env.AUTO_REPLY_FLUSH_MAX_AGE_H || 24);
+
+/** Notifikasi Telegram ringan ke admin (opsional — butuh BOT_TOKEN + ADMIN_CHAT_ID). */
+async function notifyTg(text) {
+  const token = process.env.BOT_TOKEN || process.env.TELEGRAM_BOT_TOKEN || "";
+  const chatId = process.env.ADMIN_CHAT_ID || process.env.TELEGRAM_CHAT_ID || "";
+  if (!token || !chatId) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, text, parse_mode: "HTML" }),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch { /* notif gagal jangan mengganggu alur balasan */ }
+}
+
+/** Kirim draft luar jam buka yang masih relevan saat toko sudah buka. */
+async function flushStaleDrafts() {
+  if (CFG.mode !== "send" || outsideHours()) return 0;
+  const cutoff = new Date(Date.now() - FLUSH_MAX_AGE_JAM * 3600_000).toISOString();
+  const rows = db.prepare(`SELECT * FROM ig_autoreply
+      WHERE status='draft' AND created_at >= ? ORDER BY created_at ASC LIMIT 20`).all(cutoff);
+  let flushed = 0;
+  for (const r of rows) {
+    if (flushed >= MAX_PER_CYCLE) break;
+
+    const st = db.prepare(`SELECT cv.handoff, d.ai_paused FROM conversations cv
+        LEFT JOIN devices d ON d.id = cv.device_id WHERE cv.id = ?`).get(r.conversation_id);
+    if (!st || Number(st.handoff) === 1 || Number(st.ai_paused) === 1) continue;
+
+    const newerIn = db.prepare(`SELECT COUNT(*) c FROM messages
+        WHERE conversation_id = ? AND direction='in' AND created_at > ?`).get(r.conversation_id, r.created_at).c;
+    if (newerIn > 0) {
+      db.prepare(`UPDATE ig_autoreply SET status='superseded', error='flush: ada pesan lebih baru', handled_at=? WHERE id=?`)
+        .run(nowIso(), r.id);
+      continue;
+    }
+    const newerOut = db.prepare(`SELECT COUNT(*) c FROM messages
+        WHERE conversation_id = ? AND direction='out' AND created_at > ?`).get(r.conversation_id, r.created_at).c;
+    if (newerOut > 0) {
+      db.prepare(`UPDATE ig_autoreply SET status='superseded', error='flush: sudah dibalas', handled_at=? WHERE id=?`)
+        .run(nowIso(), r.id);
+      continue;
+    }
+
+    const wa = db.prepare(`SELECT c.wa FROM conversations cv JOIN customers c ON c.id = cv.customer_id
+        WHERE cv.id = ?`).get(r.conversation_id)?.wa || "";
+    const sent = await sendIg(String(wa), r.draft);
+    if (sent.ok) {
+      recordOutgoing(r.conversation_id, r.draft);
+      db.prepare(`UPDATE ig_autoreply SET status='sent', error='flush otomatis saat jam buka', handled_at=? WHERE id=?`)
+        .run(nowIso(), r.id);
+      log(`FLUSH DRAFT → ${r.conversation_id} @${r.customer}: ${String(r.draft).slice(0, 100)}`);
+      await notifyTg(`📤 <b>IG · balasan tertunda terkirim otomatis</b>\n@${r.customer}\n${String(r.draft).slice(0, 200)}`);
+      flushed++;
+    } else {
+      db.prepare(`UPDATE ig_autoreply SET error=? WHERE id=?`).run(`flush gagal: ${sent.error}`, r.id);
+      log(`FLUSH DRAFT gagal ${r.conversation_id}: ${sent.error}`);
+    }
+    await new Promise((res) => setTimeout(res, 1200)); // jeda antar kirim
+  }
+  return flushed;
+}
+
 const COMPLAIN_RE =
   /(komplain|kecewa|penipu|scam|refund|uang\s+kembali|tipu|marah|polisi|curang|cacat|belum\s+selesai|lama\s+sekali|garansi\s+(tidak|tak|gak|ndak))/i;
 
@@ -923,6 +1002,7 @@ async function main() {
       if (CFG.mode === "send" && !IG_TOKEN) log("ERR: mode=send tapi IG token kosong — balasan tidak akan terkirim.");
       else {
         try { await cycle(); } catch (e) { log("ERR cycle:", String(e).slice(0, 300)); }
+        try { await flushStaleDrafts(); } catch (e) { log("ERR flush:", String(e).slice(0, 300)); }
         try { await followUpPass(); } catch (e) { log("ERR followup:", String(e).slice(0, 300)); }
       }
     }
