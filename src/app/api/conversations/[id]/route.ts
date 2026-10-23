@@ -55,7 +55,7 @@ export async function PATCH(
   if (!__auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const db = getDb();
   const { id } = await params;
-  const body = (await req.json()) as { status?: string };
+  const body = (await req.json()) as { status?: string; handoff?: boolean };
 
   const existing = db.prepare(`SELECT * FROM conversations WHERE id = ?`).get(id) as
     | Record<string, unknown>
@@ -70,6 +70,12 @@ export async function PATCH(
   }
 
   db.prepare(`UPDATE conversations SET status = ? WHERE id = ?`).run(status, id);
+
+  // 15 Okt 2026 (perintah Kapten): handoff bisa dibatalkan/dinyalakan dari UI.
+  // Sebelumnya handoff hanya bisa aktif dan tidak ada kontrol untuk mengembalikannya.
+  if (typeof body.handoff === "boolean") {
+    db.prepare(`UPDATE conversations SET handoff = ? WHERE id = ?`).run(body.handoff ? 1 : 0, id);
+  }
 
   const convoRow = db
     .prepare(

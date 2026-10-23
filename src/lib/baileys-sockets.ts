@@ -25,7 +25,15 @@ import { monitorEvent } from "./monitor";
 import { emitRiskEvents, scanRiskSignals } from "./detect-risk";
 import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
-import { buildProdukPriceContext, resolveProdukForOrder, searchProdukCatalog, lookupProdukImage, fetchProdukImageBase64, searchProdukAlternatives } from "./produk-pricelist";
+import { buildProdukPriceContext, resolveProdukForOrder, searchProdukCatalog, fetchProdukImageBase64, searchProdukAlternatives } from "./produk-pricelist";
+import {
+  isServicePriceQuestion,
+  replyCarriesPrice,
+  schedulePriceFollowUps,
+  cancelPriceFollowUps,
+  ensurePriceFollowUpTable,
+  PRICE_FOLLOWUP_STAGE1_TEXT,
+} from "./price-followup";
 import { checkServiceArea, nearestStore, distanceLabel } from "./nevra-cod/geo";
 import { estimateOngkir } from "./nevra-cod/ongkir";
 import { buildOjolMessage } from "./nevra-cod/ojol";
@@ -349,6 +357,9 @@ export async function startQrSession(deviceId: string): Promise<string | null> {
           db.prepare(
             `UPDATE conversations SET last_message = ?, last_message_at = ?, unread = unread + 1, status = 'unread', last_nudge_at = NULL, followup_stage = 0 WHERE id = ?`
           ).run(body, now, String(convo.id));
+          // 20 Okt 2026 (perintah Kapten): customer membalas → rangkaian follow-up
+          // harga service yang masih pending dibatalkan (jangan mengganggu).
+          cancelPriceFollowUps(db, String(convo.id));
         }
         const messageId = `msg_${Math.random().toString(36).slice(2, 10)}`;
         let storedMedia: { path: string; mime: string; size: number } | null = null;
@@ -898,7 +909,7 @@ async function firePendingReply(convoId: string) {
 }
 
 /** NEVRA COD (9 Okt 2026) — kirim file nota (PDF siap print) ke customer. */
-async function sendOrderNota(
+export async function sendOrderNota(
   db: ReturnType<typeof getDb>,
   deviceId: string,
   fromJid: string,
@@ -1052,6 +1063,87 @@ async function sendOrderKupon(
   } catch {
     return false;
   }
+}
+
+/** 17 Okt 2026 (perintah Kapten): NEVRA SALES — sapaan AKTIF untuk chat baru.
+ *  Dua pesan terpisah selisih ±5 detik:
+ *   1) sapaan sesuai jam WITA + nama customer + perkenalan
+ *      "Hallo kak, saya Nevra AI agent sales milik iKARAL";
+ *   2) tawaran 3–5 produk laris (kabel data, batok charger, dll) dari API
+ *      live produk.ikaral.id — fallback daftar statis bila API gagal.
+ *  Best-effort: tidak menggagalkan alur bila ada langkah yang gagal. */
+async function sendNevraGreetingFlow(
+  db: ReturnType<typeof getDb>,
+  deviceId: string,
+  fromJid: string,
+  convoId: string,
+  agent: Record<string, unknown>,
+  customerName: string,
+  hasRealName: boolean,
+  _settings?: Record<string, unknown>
+): Promise<void> {
+  const agentName = String(agent.name ?? "Nevra");
+  const agentId = String(agent.id ?? "");
+  const nama = hasRealName ? String(customerName).trim() : "Kak";
+  const jamWita = new Date(Date.now() + 8 * 3600 * 1000).getUTCHours();
+  const salam =
+    jamWita >= 4 && jamWita < 11
+      ? "Selamat pagi"
+      : jamWita >= 11 && jamWita < 15
+        ? "Selamat siang"
+        : jamWita >= 15 && jamWita < 19
+          ? "Selamat sore"
+          : "Selamat malam";
+  const halo1 =
+    `Hallo ${nama}! ${salam} 🙏\n` +
+    `Saya Nevra, AI agent sales milik iKARAL 😊\n` +
+    `Siap bantu kakak cari sparepart & aksesoris HP. Mau cari barang apa hari ini kak?`;
+  const ok1 = await sendTextMessage(deviceId, fromJid, halo1);
+  if (ok1) persistOutMessage(db, convoId, halo1, agentName, deviceId, "text", agentId);
+
+  // Pesan ke-2 — tawaran produk laris, kirim ±5 detik setelah sapaan.
+  await new Promise((r) => setTimeout(r, 5000));
+  // 20 Okt 2026: batalkan promo jika customer sudah membalas lebih dulu.
+  // Tanpa ini, promo bisa terkirim setelah jawaban AI dan terlihat tidak nyambung.
+  const lastMsg = db
+    .prepare(`SELECT body FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1`)
+    .get(convoId) as { body?: string } | undefined;
+  if (!lastMsg || String(lastMsg.body ?? "").trim() !== halo1.trim()) return;
+  const tawaran = await buildTawaranLaris();
+  if (tawaran) {
+    const ok2 = await sendTextMessage(deviceId, fromJid, tawaran);
+    if (ok2) persistOutMessage(db, convoId, tawaran, agentName, deviceId, "text", agentId);
+  }
+}
+
+/** Tawaran 3–5 produk laris dari API live produk.ikaral.id; fallback daftar statis. */
+async function buildTawaranLaris(): Promise<string> {
+  const keywords = ["kabel data", "charger", "headset", "tempered glass", "power bank"];
+  const picked: { name: string; formattedPrice: string }[] = [];
+  try {
+    for (const kw of keywords) {
+      if (picked.length >= 5) break;
+      const items = await searchProdukCatalog(kw, 4, true);
+      const item = items.find((it) => it.stockKnown && it.stock > 0 && it.price > 0);
+      if (item) picked.push({ name: item.name, formattedPrice: item.formattedPrice });
+    }
+  } catch {
+    /* fallback statis di bawah */
+  }
+  const lines: string[] = [];
+  if (picked.length >= 3) {
+    picked.slice(0, 5).forEach((p, i) => lines.push(`${i + 1}. *${p.name}* — ${p.formattedPrice}`));
+  } else {
+    lines.push("1. *Kabel Data* — multi tipe 🔌");
+    lines.push("2. *Batok/Case Charger* ⚡");
+    lines.push("3. *Headset / Earphone* 🎧");
+    lines.push("4. *Tempered Glass* 🛡️");
+    lines.push("5. *Power Bank* 🔋");
+  }
+  return (
+    `🔥 Sambil menunggu kak, ini produk laris di iKARAL:\n${lines.join("\n")}\n\n` +
+    `Ketik nama barangnya ya kak, nanti saya carikan stok & fotonya 😊`
+  );
 }
 
 /** Download media WA via export Baileys (13 Okt 2026 — fix produksi: sock.downloadMediaMessage
@@ -1299,7 +1391,13 @@ async function handleCodMessage(
       await finish();
       return true;
     }
-    await send(identityTemplateText(cust?.name));
+    // 20 Okt 2026 (perintah Kapten): JANGAN kirim template "form data pesanan"
+    // seolah order sudah ada. Kalau belum ada order, jelaskan jujur & minta
+    // konfirmasi barang/jumlah — jangan mengarang nota.
+    await send(
+      `Maaf kak, pesanan ini belum tercatat di sistem kami 🙏 ` +
+        `Boleh sebutkan nama barang & jumlahnya? Saya buatkan pesanannya sekarang ya.`
+    );
     await finish();
     return true;
   }
@@ -1412,6 +1510,28 @@ async function handleCodMessage(
   return false;
 }
 
+/** 20 Okt 2026 (perintah Kapten): hanya sapaan murni yang boleh memicu
+ *  greeting otomatis. Pesan pertama yang sudah berisi kebutuhan produk
+ *  ("Selamat sore, ada charger iPhone?") WAJIB langsung diproses AI —
+ *  jangan dibalas template sapaan + promo yang mengabaikan pertanyaan. */
+function isPureGreeting(body: string): boolean {
+  const t = String(body ?? "")
+    .toLowerCase()
+    // Normalisasi sapaan berulang: "halooo" -> "halo", "hiii" -> "hi".
+    .replace(/(.)\1{2,}/g, "$1")
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!t || t.length > 60) return false;
+  const allowed = new Set([
+    "halo", "hallo", "haloo", "hai", "hii", "hi", "hello", "assalamualaikum",
+    "salam", "selamat", "pagi", "siang", "sore", "malam", "kak", "min",
+    "admin", "permisi", "tes", "test", "p", "bang", "bro", "gan", "mas",
+    "mbak", "bu", "pak",
+  ]);
+  return t.split(" ").every((w) => allowed.has(w));
+}
+
 async function maybeAutoReply(
   deviceId: string,
   fromJid: string,
@@ -1422,6 +1542,7 @@ async function maybeAutoReply(
   info?: { body: string; kind: string; media?: { data: string; mediaType: string }; geo?: { lat: number; lng: number } },
   rawMsg?: unknown
 ) {
+  let ownsBusy = false;
   try {
     const db = getDb();
     const device = db
@@ -1432,7 +1553,13 @@ async function maybeAutoReply(
     if (device && Number(device.ai_paused ?? 0) === 1) return;
     // 08 Sep 2026: anti double-reply — reply lain sedang dibuat utk chat ini →
     // antre coalesce (pesan tidak hilang, dijawab setelah reply selesai).
-    if (autoReplyBusy.has(convoId)) {
+    // Pesan lokasi & permintaan nota/struk TIDAK boleh ikut antre busy:
+    // keduanya adalah pemicu sistem (buat order / kirim nota), bukan teks
+    // obrolan. Dulu lokasi ikut di-queue lalu diproses sebagai teks biasa →
+    // order tidak pernah dibuat & AI mengarang "pesanan sudah dibuat".
+    const bypassBusy = info?.kind === "location" || isStrukRequest(body);
+    const wasBusy = autoReplyBusy.has(convoId);
+    if (wasBusy && !bypassBusy) {
       const pending = pendingReplyTimers.get(convoId);
       if (pending) clearTimeout(pending.timer);
       pendingReplyTimers.set(convoId, {
@@ -1443,7 +1570,9 @@ async function maybeAutoReply(
       return;
     }
     autoReplyBusy.add(convoId);
-    setTimeout(() => autoReplyBusy.delete(convoId), 60000);
+    // Hanya pemilik lock yang boleh melepasnya (pesan bypass lokasi/nota
+    // tidak boleh menghapus lock milik balasan yang sedang berjalan).
+    ownsBusy = !wasBusy;
     const agents = db
       .prepare(`SELECT * FROM ai_agents WHERE active = 1 ORDER BY created_at ASC`)
       .all() as Record<string, unknown>[];
@@ -1958,16 +2087,32 @@ async function maybeAutoReply(
             ? ``
             : ``)
       : "";
-    if (msgCount.c <= 1 && greeting) {
-      logAutoReply("greeting", convoId, body, deviceId);
-      const ready = await waitForDeviceConnected(deviceId, 5000);
-      if (ready) {
-        const sent = await sendTextMessage(deviceId, fromJid, greeting);
-        if (sent) {
-          persistOutMessage(db, convoId, greeting, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+    if (msgCount.c <= 1) {
+      // 17 Okt 2026 (perintah Kapten): Nevra (sales, price_source='produk') memakai
+      // sapaan AKTIF 2 pesan — perkenalan (jam + nama) lalu tawaran produk laris
+      // selisih ±5 detik — BUKAN greeting toko statis.
+      if (String(agent.price_source) === "produk") {
+        if (isPureGreeting(body)) {
+          logAutoReply("greeting-nevra", convoId, body, deviceId);
+          const ready = await waitForDeviceConnected(deviceId, 5000);
+          if (ready) {
+            void sendNevraGreetingFlow(db, deviceId, fromJid, convoId, agent, customerName, hasRealName, settings).catch(() => {});
+          }
+          return;
         }
+        // 20 Okt 2026: Nevra TIDAK memakai greeting toko statis. Jika pesan
+        // pertama bukan sapaan murni (mis. langsung tanya produk), lanjut ke AI.
+      } else if (greeting) {
+        logAutoReply("greeting", convoId, body, deviceId);
+        const ready = await waitForDeviceConnected(deviceId, 5000);
+        if (ready) {
+          const sent = await sendTextMessage(deviceId, fromJid, greeting);
+          if (sent) {
+            persistOutMessage(db, convoId, greeting, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+          }
+        }
+        return;
       }
-      return;
     }
 
     // Memori percakapan: kirim riwayat 20 pesan terakhir (tanpa pesan ini) ke AI
@@ -2232,6 +2377,47 @@ async function maybeAutoReply(
     }
     const rawText = reply ? String(reply).trim() : "";
     let { cleanText, orderDirective, addressDirective, imageDirectives, negoDirective } = extractOrderDirective(rawText);
+    // 20 Okt 2026 (perintah Kapten): share-location TANPA order tertunda.
+    // Dulu AI bisa menjawab "pesanannya sudah saya buatkan" padahal tidak ada
+    // baris ORDER & tidak ada order di DB. Paksa model menulis ORDER dari
+    // konteks yang sudah disepakati; kalau tidak bisa, jangan kirim klaim fiktif.
+    if (String(info?.kind ?? "") === "location" && info?.geo && agentAllowsAction(agent, "create_order") && !orderDirective && reply) {
+      const hasPending = db.prepare(`SELECT 1 FROM pending_orders WHERE customer_id = ?`).get(customerId);
+      const hasRecentOrder = db
+        .prepare(
+          `SELECT 1 FROM orders WHERE customer_id = ? AND payment_method = 'cod' AND status NOT IN ('cancelled','void','refunded') AND created_at >= datetime('now','-2 day')`
+        )
+        .get(customerId);
+      if (!hasPending && !hasRecentOrder) {
+        const forceLoc =
+          "\n[PERINTAH SISTEM] Customer BARU SAJA mengirim lokasi. Pesanan BELUM tercatat di sistem. " +
+          "Jika nama produk & jumlah sudah disepakati di percakapan ini, tulis SEKARANG baris baru:\n" +
+          "ORDER: <nama produk persis dari katalog di atas>|<jumlah>\n" +
+          "JANGAN mengaku pesanan sudah dibuat sebelum baris ORDER ditulis. " +
+          "Jika produk/jumlah belum jelas, jangan tulis ORDER; tanyakan singkat produk & jumlahnya.";
+        const forcedLoc = await callChat(provider, model, system + forceLoc, body, 400, 0.2, history).catch(() => null);
+        if (forcedLoc) {
+          const exLoc = extractOrderDirective(String(forcedLoc));
+          if (exLoc.orderDirective) {
+            reply = forcedLoc;
+            cleanText = exLoc.cleanText;
+            orderDirective = exLoc.orderDirective;
+            addressDirective = exLoc.addressDirective;
+            imageDirectives = exLoc.imageDirectives;
+            negoDirective = exLoc.negoDirective;
+          }
+        }
+        if (
+          !orderDirective &&
+          /(sudah|telah).{0,25}(buat|dibuat|proses)|pesanan.{0,25}(jadi|dibuat)|nota.{0,25}siap/i.test(cleanText)
+        ) {
+          cleanText =
+            "Maaf kak, pesanan ini belum tercatat di sistem kami 🙏 " +
+            "Boleh konfirmasi nama barang & jumlahnya? Saya buatkan pesanannya sekarang.";
+          reply = cleanText;
+        }
+      }
+    }
     // 08 Sep 2026: trigger diterima tapi model belum menulis ORDER: → paksa sekali
     // (bug nyata: customer kirim "sharlok" malah diminta ulang kata kunci).
     if (detectOrderTrigger(body) && agentAllowsAction(agent, "create_order") && !orderDirective && reply) {
@@ -2326,6 +2512,26 @@ async function maybeAutoReply(
         persistOutMessage(db, convoId, finalText, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
         sentAny = true;
         lastText = finalText;
+        // 20 Okt 2026 (perintah Kapten): pertanyaan harga SERVICE → jadwalkan
+        // follow-up (4–7 dtk nego teknisi, beberapa menit, lalu besok 1x).
+        if (
+          !agentAllowsAction(agent, "create_order") &&
+          isServicePriceQuestion(body) &&
+          replyCarriesPrice(finalText)
+        ) {
+          try {
+            schedulePriceFollowUps(db, {
+              conversationId: convoId,
+              deviceId,
+              jid: fromJid,
+              customerId,
+              agentId: String(agent.id ?? ""),
+              replyText: finalText,
+            });
+          } catch {
+            /* follow-up opsional — jangan gagalkan balasan */
+          }
+        }
       }
     }
 
@@ -2335,39 +2541,75 @@ async function maybeAutoReply(
     const dataAccess = getAgentDataAccess(String(agent.id ?? ""));
     if (imageDirectives.length > 0 && dataAccess.product_media) {
       for (const imgName of imageDirectives) {
+        // Nevra mengambil foto hanya dari produk.ikaral.id. Jangan bergantung pada
+        // katalog lokal marketing: produk bisa cocok di sana tetapi tidak punya foto,
+        // sedangkan gambar live tersedia di ICIS. Cocokkan nama secara ketat agar
+        // pencarian luas tidak pernah mengirim foto varian/barang yang keliru.
+        if (String(agent.price_source ?? "catalog") === "produk") {
+          const normalizeName = (value: string) =>
+            String(value ?? "")
+              .normalize("NFKD")
+              .replace(/[\u0300-\u036f]/g, "")
+              .toLowerCase()
+              .replace(/[^a-z0-9]+/g, " ")
+              .trim()
+              .replace(/\s+/g, " ");
+          let liveProduct: Awaited<ReturnType<typeof searchProdukCatalog>>[number] | undefined;
+          try {
+            const fresh = await searchProdukCatalog(imgName, 20, true);
+            const wantedName = normalizeName(imgName);
+            liveProduct = fresh.find((item) => normalizeName(item.name) === wantedName);
+          } catch {
+            /* jangan gunakan katalog lokal/cached untuk mengirim foto yang belum terverifikasi */
+          }
+
+          if (!liveProduct?.imageUrl) {
+            const unavailable = liveProduct
+              ? `Maaf kak, foto ${liveProduct.name} belum tersedia 🙏 Saya tetap bisa bantu jelaskan barangnya ya.`
+              : `Maaf kak, saya belum menemukan foto yang cocok untuk ${imgName} 🙏 Boleh kirim nama atau tipe barang yang lebih lengkap?`;
+            const sentUnavailable = await sendTextMessage(deviceId, fromJid, unavailable);
+            if (sentUnavailable) {
+              persistOutMessage(db, convoId, unavailable, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+              sentAny = true;
+              lastText = lastText || unavailable;
+            }
+            continue;
+          }
+
+          const imageBase64 = await fetchProdukImageBase64(liveProduct.imageUrl);
+          if (!imageBase64) {
+            const fetchFailed = `Maaf kak, foto ${liveProduct.name} belum berhasil disiapkan saat ini 🙏 Saya tetap bisa bantu jelaskan barangnya.`;
+            const sentFetchFailed = await sendTextMessage(deviceId, fromJid, fetchFailed);
+            if (sentFetchFailed) {
+              persistOutMessage(db, convoId, fetchFailed, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+              sentAny = true;
+              lastText = lastText || fetchFailed;
+            }
+            continue;
+          }
+
+          const sentLiveImage = await sendProductImage(deviceId, fromJid, imageBase64, liveProduct.name);
+          if (sentLiveImage) {
+            let liveBuffer: Buffer | undefined;
+            try { liveBuffer = Buffer.from(String(imageBase64).replace(/^data:[^;]+;base64,/, ""), "base64"); } catch { liveBuffer = undefined; }
+            persistOutMessage(db, convoId, `📷 ${liveProduct.name}`, String(agent.name ?? "AI"), deviceId, "image", String(agent.id ?? ""), liveBuffer && liveBuffer.length ? { buffer: liveBuffer, mime: "image/jpeg", name: `${liveProduct.name}.jpg` } : undefined);
+            sentAny = true;
+            lastText = lastText || `📷 ${liveProduct.name}`;
+          } else {
+            const sendFailed = `Maaf kak, foto ${liveProduct.name} belum berhasil terkirim saat ini 🙏 Saya tetap bisa bantu jelaskan barangnya.`;
+            const sentSendFailed = await sendTextMessage(deviceId, fromJid, sendFailed);
+            if (sentSendFailed) {
+              persistOutMessage(db, convoId, sendFailed, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+              sentAny = true;
+              lastText = lastText || sendFailed;
+            }
+          }
+          continue;
+        }
+
         let prod = findProduct(db, imgName, {
           ...getAgentProductScope(String(agent.id ?? "")),
         });
-        // 04 Okt 2026 (perintah Kapten): bila harga bersumber gudang ICIS dan produk
-        // tidak ada di katalog internal, kirim foto dari gudang bila ada fotonya.
-        if (!prod && String(agent.price_source ?? "catalog") === "produk") {
-          let imgUrl = lookupProdukImage(imgName);
-          // 16 Okt 2026 (perintah Kapten): KONEKTOR LIVE — kalau foto belum ada di
-          // cache, cari katalog API fresh dulu supaya GAMBAR: selalu bisa terkirim.
-          if (!imgUrl) {
-            try {
-              const fresh = await searchProdukCatalog(imgName, 5, true);
-              const hit = fresh.find((p) => p.imageUrl);
-              if (hit?.imageUrl) imgUrl = hit.imageUrl;
-            } catch {
-              /* fallback aman */
-            }
-          }
-          if (imgUrl) {
-            const b64 = await fetchProdukImageBase64(imgUrl);
-            if (b64) {
-              const okP = await sendProductImage(deviceId, fromJid, b64, imgName.slice(0, 900));
-              if (okP) {
-                let imgBuf: Buffer | undefined;
-                try { imgBuf = Buffer.from(String(b64).replace(/^data:[^;]+;base64,/, ""), "base64"); } catch { imgBuf = undefined; }
-                persistOutMessage(db, convoId, `📷 ${imgName}`, String(agent.name ?? "AI"), deviceId, "image", String(agent.id ?? ""), imgBuf && imgBuf.length ? { buffer: imgBuf, mime: "image/jpeg", name: `${imgName}.jpg` } : undefined);
-                sentAny = true;
-                lastText = lastText || `📷 ${imgName}`;
-                continue;
-              }
-            }
-          }
-        }
         if (!prod) continue;
         if (!prod.image) {
           const noImg = `Maaf kak, fotonya belum ada untuk ${String(prod.name)} 🙏 Info lengkapnya bisa saya jelaskan lewat chat ya.`;
@@ -2511,6 +2753,10 @@ async function maybeAutoReply(
     ).run(lastText, new Date().toISOString(), convoId);
   } catch {
     /* auto-reply tidak boleh mengganggu alur pesan */
+  } finally {
+    // 20 Okt 2026: kunci busy dilepas tepat saat balasan selesai (bukan timer
+    // 60 detik) supaya pesan berikutnya tidak tertahan lama / salah antre.
+    if (ownsBusy) autoReplyBusy.delete(convoId);
   }
 }
 
@@ -2925,6 +3171,10 @@ function extractOrderDirective(text: string): {
   for (const imgLine of imgs) {
     clean = clean.replace(new RegExp(`^GAMBAR\\s*:\\s*${imgLine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "gim"), "");
   }
+  // 20 Okt 2026 (perintah Kapten): buang SEMUA sisa baris direktif internal —
+  // termasuk format tidak valid seperti "NEGO: nama" tanpa harga — supaya
+  // tidak pernah bocor/terkirim ke pelanggan.
+  clean = clean.replace(/^\s*(ORDER|NEGO|ALAMAT|GAMBAR)\s*:.*$/gim, "").trim();
   return {
     cleanText: clean.trim(),
     orderDirective: m
@@ -3039,7 +3289,16 @@ async function tryCreateOrderFromAi(
     };
   }
   const effQty = useProdukApi ? requestedQty : Math.min(requestedQty, stock);
-  const subtotal = price * effQty;
+  // 20 Okt 2026 (perintah Kapten): samakan harga order dengan penawaran AI.
+  // Aturan Nevra: diskon maks 5% untuk pembelian >=2 item; dibulatkan ke 500
+  // agar sama dengan harga yang biasa disebut AI (mis. 66.150 -> 63.000).
+  const listPrice = price;
+  const unitPrice =
+    useProdukApi && effQty >= 2
+      ? Math.round((listPrice * 0.95) / 500) * 500
+      : listPrice;
+  const discount = (listPrice - unitPrice) * effQty;
+  const subtotal = unitPrice * effQty;
   // 11 Okt 2026 (Kapten): ongkir = estimasi tier dari jarak lokasi customer
   // (konsisten dgn nevra-cod); fallback flat Rp12.000 bila lokasi belum ada.
   let custLoc: { lat?: number; lng?: number } | undefined;
@@ -3073,14 +3332,15 @@ async function tryCreateOrderFromAi(
   // ke toko saat pickup). Order AI langsung status 'created' + payment_method 'cod'.
   db.prepare(
     `INSERT INTO orders (id, code, customer_id, items, subtotal, shipping, discount, total, status, payment_method, payment_url, source, assigned_agent_id, created_at, paid_at, expired_at, device_id)
-     VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'created', 'cod', '', 'chat_ai', ?, ?, NULL, NULL, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'created', 'cod', '', 'chat_ai', ?, ?, NULL, NULL, ?)`
   ).run(
     id,
     code,
     customerId,
-    JSON.stringify([{ productId: String(p.id), productName, price, qty: effQty }]),
+    JSON.stringify([{ productId: String(p.id), productName, price: unitPrice, qty: effQty }]),
     subtotal,
     shipping,
+    discount,
     total,
     agentId || null,
     now,
@@ -3109,8 +3369,8 @@ async function tryCreateOrderFromAi(
       `cdl_${Math.random().toString(36).slice(2, 10)}`,
       customerId,
       productName,
-      price,
-      price,
+      listPrice,
+      unitPrice,
       effQty,
       id,
       now
@@ -3447,6 +3707,30 @@ export async function runFollowUpLoop(): Promise<void> {
  *  50–90 menit, lalu follow-up #3 keesokan harinya (16–22 jam). Nudge cepat
  *  45 detik tetap di runNudgeLoop. Anti-spam: stage berjalan 0→1→2, reset
  *  ke 0 saat customer balas. TANPA handoff — konteks riwayat tetap terkirim. */
+/** 20 Okt 2026 (perintah Kapten): konteks follow-up agar Nevra tidak
+ *  mengulang permintaan alamat/lokasi yang sudah diterima. */
+function buildFollowUpContext(db: ReturnType<typeof getDb>, customerId: string): string {
+  try {
+    const order = db
+      .prepare(
+        `SELECT code, status FROM orders WHERE customer_id = ? AND status NOT IN ('cancelled','void','refunded') ORDER BY created_at DESC LIMIT 1`
+      )
+      .get(customerId) as { code?: string; status?: string } | undefined;
+    if (order) {
+      return `\n[KONTEKS FOLLOW-UP] Pesanan ${String(order.code ?? "")} sudah tercatat (status ${String(order.status ?? "")}). JANGAN minta nama/HP/alamat/barang lagi. Follow-up status pengambilan/ojol atau tawarkan bantuan lain.`;
+    }
+    const loc = db
+      .prepare(`SELECT lat, lng FROM customers WHERE id = ?`)
+      .get(customerId) as { lat?: number | null; lng?: number | null } | undefined;
+    if (loc && loc.lat != null && loc.lng != null) {
+      return `\n[KONTEKS FOLLOW-UP] Customer SUDAH share lokasi, tetapi pesanan BELUM tercatat. JANGAN minta alamat/lokasi lagi. Minta konfirmasi nama & jumlah barang, lalu tawarkan "saya buatkan pesanannya sekarang".`;
+    }
+  } catch {
+    /* konteks opsional */
+  }
+  return "";
+}
+
 export async function runSalesTieredFollowUp(): Promise<void> {
   try {
     const db = getDb();
@@ -3471,9 +3755,17 @@ export async function runSalesTieredFollowUp(): Promise<void> {
     for (const convo of candidates) {
       try {
         const last = db
-          .prepare(`SELECT direction FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1`)
-          .get(String(convo.id)) as { direction: string } | undefined;
+          .prepare(`SELECT direction, agent_id FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1`)
+          .get(String(convo.id)) as { direction: string; agent_id?: string | null } | undefined;
         if (!last || last.direction !== "out") continue;
+        // 20 Okt 2026 (perintah Kapten): hanya follow-up SALES. Jangan biarkan
+        // Nevra mem-follow-up percakapan service/CS milik iKiko atau manusia.
+        const lastAgent = last.agent_id
+          ? (db.prepare(`SELECT allowed_actions FROM ai_agents WHERE id = ?`).get(String(last.agent_id)) as
+              | Record<string, unknown>
+              | undefined)
+          : undefined;
+        if (!lastAgent || !agentAllowsAction(lastAgent, "create_order")) continue;
         const device = db
           .prepare(`SELECT * FROM devices WHERE id = ?`)
           .get(String(convo.device_id)) as
@@ -3531,9 +3823,10 @@ export async function runSalesTieredFollowUp(): Promise<void> {
         if (!wa) continue;
         const jid = wa.startsWith("0") ? `62${wa.slice(1)}@s.whatsapp.net` : `${wa}@s.whatsapp.net`;
         const stage = Number(convo.followup_stage ?? 0);
-        const prompt = stage === 0
+        const prompt = (stage === 0
           ? "Pelanggan belum membalas sejak sekitar 1 jam. Kirim SATU follow-up natural & lembut seperti sales WA asli (maks 2 kalimat): sebut nama, tanyakan kabar/progress minatnya, atau tawarkan bantuan lanjutan — variatif, jangan template berulang, tanpa emoji berlebihan."
-          : "Sudah sehari pelanggan tidak membalas. Kirim SATU follow-up terakhir yang natural & sopan seperti sales WA asli (maks 2 kalimat): kabari bahwa produknya masih tersedia / siap dibantu, tanpa memaksa. Tanpa emoji berlebihan.";
+          : "Sudah sehari pelanggan tidak membalas. Kirim SATU follow-up terakhir yang natural & sopan seperti sales WA asli (maks 2 kalimat): kabari bahwa produknya masih tersedia / siap dibantu, tanpa memaksa. Tanpa emoji berlebihan.") +
+          buildFollowUpContext(db, String(convo.customer_id));
         const historyRows = db
           .prepare(
             `SELECT direction, body FROM messages WHERE conversation_id = ? AND created_at >= datetime('now', '-1 day') ORDER BY rowid DESC LIMIT 8`
@@ -3590,6 +3883,10 @@ export async function runNudgeLoop(): Promise<void> {
   try {
     const db = getDb();
     const cutoff = new Date(Date.now() - NUDGE_AFTER_MS).toISOString();
+    // 20 Okt 2026: jangan nudge percakapan lama (bisa membanjiri pelanggan
+    // saat service restart). Hanya chat yang putus dalam 3 jam terakhir,
+    // maksimal 5 per siklus.
+    const recentWindow = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
     if (isRestHour()) return;
 
     const convos = db
@@ -3597,16 +3894,26 @@ export async function runNudgeLoop(): Promise<void> {
         `SELECT * FROM conversations
          WHERE status IN ('replied', 'read')
            AND handoff = 0 AND last_nudge_at IS NULL AND last_message_at < ?
-         LIMIT 20`
+           AND last_message_at > ?
+         ORDER BY last_message_at DESC
+         LIMIT 5`
       )
-      .all(cutoff) as Record<string, unknown>[];
+      .all(cutoff, recentWindow) as Record<string, unknown>[];
 
     for (const convo of convos) {
       try {
         const last = db
-          .prepare(`SELECT direction FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1`)
-          .get(String(convo.id)) as { direction: string } | undefined;
+          .prepare(`SELECT direction, agent_id FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1`)
+          .get(String(convo.id)) as { direction: string; agent_id?: string | null } | undefined;
         if (!last || last.direction !== "out") continue;
+        // 20 Okt 2026 (perintah Kapten): follow-up cepat HANYA untuk percakapan
+        // sales (balasan terakhir dari agent yang boleh buat_order).
+        const lastAgent = last.agent_id
+          ? (db.prepare(`SELECT allowed_actions FROM ai_agents WHERE id = ?`).get(String(last.agent_id)) as
+              | Record<string, unknown>
+              | undefined)
+          : undefined;
+        if (!lastAgent || !agentAllowsAction(lastAgent, "create_order")) continue;
 
         const device = db
           .prepare(`SELECT * FROM devices WHERE id = ?`)
@@ -3667,7 +3974,8 @@ export async function runNudgeLoop(): Promise<void> {
           provider,
           model,
           system,
-          "Pelanggan belum membalas pesan terakhirmu selama beberapa saat. Kirim SATU follow-up singkat yang NATURAL seperti sales WA asli (maks 1 kalimat): santai dan variatif, jangan pakai template yang diulang-ulang seperti \"Halo X! Ada lagi yang bisa dibantu?\". Kalau konteksnya sudah tuntas, cukup tanya singkat yang wajar. Tanpa emoji berlebihan.",
+          "Pelanggan belum membalas pesan terakhirmu selama beberapa saat. Kirim SATU follow-up singkat yang NATURAL seperti sales WA asli (maks 1 kalimat): santai dan variatif, jangan pakai template yang diulang-ulang seperti \"Halo X! Ada lagi yang bisa dibantu?\". Kalau konteksnya sudah tuntas, cukup tanya singkat yang wajar. Tanpa emoji berlebihan." +
+            buildFollowUpContext(db, String(convo.customer_id)),
           120,
           0.7,
           history
@@ -3685,6 +3993,140 @@ export async function runNudgeLoop(): Promise<void> {
         }
       } catch {
         /* per-convo */
+      }
+    }
+  } catch {
+    /* loop aman */
+  }
+}
+
+/**
+ * 20 Okt 2026 (perintah Kapten): follow-up harga SERVICE iKiko.
+ * Tahap 1 = 4–7 detik setelah harga (teks tetap: nego ke teknisi),
+ * tahap 2 = beberapa menit kemudian, tahap 3 = besok pagi 1x.
+ * Batal otomatis bila pelanggan membalas / chat diambil alih manusia.
+ */
+export async function runPriceFollowUpLoop(): Promise<void> {
+  try {
+    const db = getDb();
+    ensurePriceFollowUpTable(db);
+    const due = db
+      .prepare(
+        `SELECT * FROM price_followups WHERE status = 'pending' AND due_at <= ? ORDER BY due_at ASC LIMIT 8`
+      )
+      .all(new Date().toISOString()) as Record<string, unknown>[];
+    for (const row of due) {
+      try {
+        const convoId = String(row.conversation_id ?? "");
+        const stage = Number(row.stage ?? 0);
+        const cancel = () => {
+          db.prepare(`UPDATE price_followups SET status = 'cancelled' WHERE id = ?`).run(String(row.id));
+        };
+        const convo = db
+          .prepare(`SELECT * FROM conversations WHERE id = ?`)
+          .get(convoId) as Record<string, unknown> | undefined;
+        if (!convo) { cancel(); continue; }
+        if (Number(convo.handoff ?? 0) === 1) { cancel(); continue; }
+        // Pelanggan membalas setelah jadwal dibuat?
+        const inbound = db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM messages WHERE conversation_id = ? AND direction = 'in' AND created_at > ?`
+          )
+          .get(convoId, String(row.created_at ?? "")) as { c: number };
+        if (Number(inbound?.c ?? 0) > 0) { cancel(); continue; }
+        // Pesan terakhir dari operator manusia? → hentikan.
+        const last = db
+          .prepare(
+            `SELECT direction, agent_id FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1`
+          )
+          .get(convoId) as { direction?: string; agent_id?: string | null } | undefined;
+        if (!last || last.direction === "in") { cancel(); continue; }
+        if (last.direction === "out" && !last.agent_id) { cancel(); continue; }
+
+        const device = db
+          .prepare(`SELECT * FROM devices WHERE id = ?`)
+          .get(String(row.device_id ?? "")) as
+          | { status?: string; paired?: number; ai_paused?: number }
+          | undefined;
+        if (!device || Number(device.ai_paused ?? 0) === 1) { cancel(); continue; }
+        // Device belum siap → tunggu siklus berikutnya (jangan buang jadwal).
+        if (device.status !== "connected" || device.paired !== 1) continue;
+        if (!sockets.get(String(row.device_id))) continue;
+
+        const agent = db
+          .prepare(`SELECT * FROM ai_agents WHERE id = ? AND active = 1`)
+          .get(String(row.agent_id ?? "")) as Record<string, unknown> | undefined;
+        if (!agent) { cancel(); continue; }
+        if (agentAllowsAction(agent, "create_order")) { cancel(); continue; }
+        if (!isWithinAgentSchedule(agent)) continue;
+        if (stage >= 2 && isRestHour()) {
+          const next = toNextOpenTime(new Date());
+          if (next.getTime() > Date.now()) {
+            db.prepare(`UPDATE price_followups SET due_at = ? WHERE id = ?`).run(
+              next.toISOString(),
+              String(row.id)
+            );
+            continue;
+          }
+        }
+        const oc = db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM orders WHERE customer_id = ? AND status IN ('created','pending','pending_payment','processing','paid')`
+          )
+          .get(String(row.customer_id ?? "")) as { c: number };
+        if (Number(oc?.c ?? 0) > 0) { cancel(); continue; }
+
+        const jid = String(row.jid ?? "");
+        if (!jid) { cancel(); continue; }
+
+        let text = "";
+        if (stage === 1) {
+          text = PRICE_FOLLOWUP_STAGE1_TEXT;
+        } else {
+          const customer = db
+            .prepare(`SELECT * FROM customers WHERE id = ?`)
+            .get(String(row.customer_id ?? "")) as Record<string, unknown> | undefined;
+          const historyRows = db
+            .prepare(
+              `SELECT direction, body FROM messages WHERE conversation_id = ? AND created_at >= datetime('now', '-1 day') ORDER BY rowid DESC LIMIT 8`
+            )
+            .all(convoId) as { direction: string; body: string }[];
+          const history: ChatHistoryItem[] = historyRows
+            .reverse()
+            .map((r) => ({
+              role: r.direction === "out" ? ("assistant" as const) : ("user" as const),
+              content: String(r.body ?? ""),
+            }));
+          const provider = String(agent.provider ?? "deepseek") as AiProviderId;
+          const model = String(agent.model ?? "").trim() || providerModels(provider)[0];
+          const system = buildAgentSystemPrompt(
+            agent,
+            String(customer?.name ?? "Pelanggan"),
+            buildExtraContext(db, agent, "", String(row.customer_id ?? ""))
+          );
+          const prompt =
+            stage === 2
+              ? "Pelanggan belum membalas setelah menanyakan harga service. Kirim SATU follow-up singkat & natural (maks 2 kalimat): tanyakan kondisi unitnya atau tawarkan cek langsung di store supaya estimasi lebih tepat. Jangan mengulang angka harga, jangan bertanya balik soal harga sudah termasuk sparepart atau jasa (itu sudah dijawab), tanpa emoji berlebihan."
+              : "Sudah sehari pelanggan belum membalas. Kirim SATU follow-up terakhir yang sopan (maks 2 kalimat): tawarkan bantuan atau jadwal cek unit di store, tanpa memaksa dan tanpa mengulang angka harga.";
+          const reply = await callChat(provider, model, system, prompt, 160, 0.7, history).catch(
+            () => null
+          );
+          text = reply ? String(reply).trim() : "";
+        }
+        if (!text) continue;
+        const sent = await sendTextMessage(String(row.device_id), jid, text);
+        if (!sent) continue;
+        const nowIso = new Date().toISOString();
+        persistOutMessage(db, convoId, text, String(agent.name ?? "AI"), String(row.device_id), "text", String(agent.id ?? ""));
+        db.prepare(
+          `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+        ).run(text, nowIso, convoId);
+        db.prepare(
+          `UPDATE price_followups SET status = 'sent', sent_at = ?, sent_text = ? WHERE id = ?`
+        ).run(nowIso, text, String(row.id));
+        console.log(`[price-followup] stage ${stage} terkirim (${convoId})`);
+      } catch {
+        /* per-row */
       }
     }
   } catch {

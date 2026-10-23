@@ -203,7 +203,7 @@ export async function buildStikerPng(input: StikerInput): Promise<Buffer> {
 }
 
 /** HTML siap print browser → printer thermal 80mm (tombol cetak + tandai terkirim). */
-export async function buildStikerHtml(input: StikerInput, orderId: string): Promise<string> {
+export async function buildStikerHtml(input: StikerInput, orderId: string, autoprint = false): Promise<string> {
   const QRCode = (await import("qrcode")).default;
   const qrData = await QRCode.toDataURL(String(input.code || "-"), { margin: 0, width: 240 });
   const lunas = isLunas(String(input.status || ""));
@@ -265,5 +265,6 @@ export async function buildStikerHtml(input: StikerInput, orderId: string): Prom
   // Catat waktu cetak ke sistem (best-effort, tidak menunggu).
   try { fetch('/api/orders/${encodeURIComponent(orderId)}/printed', { method: 'POST' }).catch(function(){}); } catch (e) {}
 </script>
+${autoprint ? `<script>setTimeout(function(){ try { window.print(); } catch(e){} }, 900);</script>` : ""}
 </body></html>`;
 }

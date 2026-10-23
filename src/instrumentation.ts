@@ -8,7 +8,7 @@ export async function register() {
     const { initDb } = await import("@/lib/init");
     initDb();
     const { getDb } = await import("@/lib/db");
-    const { startQrSession, runFollowUpLoop, runNudgeLoop, runSalesTieredFollowUp } = await import("@/lib/baileys-sockets");
+    const { startQrSession, runFollowUpLoop, runNudgeLoop, runSalesTieredFollowUp, runPriceFollowUpLoop } = await import("@/lib/baileys-sockets");
     const db = getDb();
     const devices = db
       .prepare(`SELECT id FROM devices WHERE (paired = 1 OR status = 'connecting') AND (connection_type IS NULL OR connection_type != 'instagram')`)
@@ -41,6 +41,14 @@ export async function register() {
     }, 30 * 1000);
     if (typeof n.unref === "function") n.unref();
     console.log("[boot] nudge loop aktif (interval 30 detik)");
+
+    // 20 Okt 2026 (perintah Kapten): follow-up harga service iKiko — tahap 1
+    // harus presisi 4–7 detik, jadi dicek tiap 3 detik (query ringan ber-index).
+    const pf = setInterval(() => {
+      void runPriceFollowUpLoop().catch(() => {});
+    }, 3 * 1000);
+    if (typeof pf.unref === "function") pf.unref();
+    console.log("[boot] price follow-up loop aktif (interval 3 detik)");
 
     // Watchdog koneksi (22 Agu 2026): tiap 60 detik pastikan semua device paired
     // punya socket hidup. Kalau socket hilang (disconnect yang tidak auto-reconnect),

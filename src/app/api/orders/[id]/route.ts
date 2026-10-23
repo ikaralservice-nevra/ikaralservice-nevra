@@ -3,7 +3,7 @@ import { requireAuth } from "@/lib/auth";
 import { initDb } from "@/lib/init";
 import { getDb, nowIso } from "@/lib/db";
 import { mapOrder } from "@/lib/mappers";
-import { autoTagCustomer } from "@/lib/baileys-sockets";
+import { autoTagCustomer, sendOrderNota } from "@/lib/baileys-sockets";
 import { monitorEvent } from "@/lib/monitor";
 
 export const dynamic = "force-dynamic";
@@ -109,6 +109,52 @@ export async function PATCH(
   // Send WA notification on payment received (best effort).
   if (status === "paid" && !wasPaid) {
     void notifyOrderPaid(db, id);
+  }
+
+  // 17 Okt 2026 (perintah Kapten): saat admin tandai DIBAYAR → sistem OTOMATIS
+  // kirim STRUK PDF (status LUNAS) ke customer via line WA agent penjual, dan
+  // cod_state → cod_lunas (transaksi COD lunas). Order lalu tampil di laman
+  // Penjualan (omset) karena sudah berstatus paid.
+  if (status === "paid" && !wasPaid) {
+    try {
+      db.prepare(
+        `UPDATE orders SET cod_state = CASE WHEN cod_state = 'batal' THEN cod_state ELSE 'cod_lunas' END WHERE id = ?`
+      ).run(id);
+      const fresh = db.prepare(`SELECT * FROM orders WHERE id = ?`).get(id) as Record<string, unknown>;
+      const cust = db
+        .prepare(`SELECT wa FROM customers WHERE id = ?`)
+        .get(String(existing.customer_id)) as { wa?: string } | undefined;
+      const waRaw = String(cust?.wa ?? "").trim();
+      if (waRaw && fresh) {
+        // Pastikan ada conversation untuk mencatat pesan keluar (FK messages.conversation_id).
+        let conv = db
+          .prepare(`SELECT id FROM conversations WHERE customer_id = ? ORDER BY created_at DESC LIMIT 1`)
+          .get(String(existing.customer_id)) as { id?: string } | undefined;
+        if (!conv?.id) {
+          const convId = `convo_${Math.random().toString(36).slice(2, 12)}`;
+          db.prepare(
+            `INSERT INTO conversations (id, customer_id, last_message, last_message_at, unread, status, assigned_agent_id, tags, device_id, handoff, followup_stage)
+             VALUES (?, ?, '', ?, 0, 'replied', ?, '[]', ?, 0, 0)`
+          ).run(convId, String(existing.customer_id), new Date().toISOString(), String(existing.assigned_agent_id ?? ""), String(existing.device_id ?? ""));
+          conv = { id: convId };
+        }
+        const jid = waRaw.includes("@") ? waRaw : `${waRaw}@s.whatsapp.net`;
+        const soldBy = resolveAgentName(db, String(existing.assigned_agent_id ?? ""));
+        const settings = db.prepare(`SELECT * FROM settings LIMIT 1`).get() as Record<string, unknown> | undefined;
+        await sendOrderNota(
+          db,
+          String(existing.device_id ?? ""),
+          jid,
+          String(conv.id),
+          soldBy,
+          String(existing.assigned_agent_id ?? ""),
+          fresh,
+          settings
+        );
+      }
+    } catch {
+      /* struk PDF otomatis best-effort — tidak menggagalkan transaksi */
+    }
   }
 
   const row = db

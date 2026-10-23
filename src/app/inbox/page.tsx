@@ -43,6 +43,7 @@ export default function InboxPage() {
   const [activeConvo, setActiveConvo] = useState<Conversation | null>(null);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
+  const [handoffBusy, setHandoffBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [deviceFilter, setDeviceFilter] = useState("all");
   const [deviceFilters, setDeviceFilters] = useState<DeviceFilter[]>([]);
@@ -104,6 +105,23 @@ export default function InboxPage() {
       await loadConversations();
     } catch {
       /* ignore */
+    }
+  };
+
+  // 15 Okt 2026 (perintah Kapten): batalkan / aktifkan handoff ke manusia dari UI.
+  const toggleHandoff = async () => {
+    if (!activeId || !activeConvo || handoffBusy) return;
+    const next = !activeConvo.handoff;
+    setHandoffBusy(true);
+    try {
+      await api.updateConversationHandoff(activeId, next);
+      setActiveConvo((prev) => (prev ? { ...prev, handoff: next } : prev));
+      await loadConversations();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Gagal mengubah status handoff";
+      window.alert(message.replace(/^API \d+:\s*/, ""));
+    } finally {
+      setHandoffBusy(false);
     }
   };
 
@@ -312,6 +330,27 @@ export default function InboxPage() {
                       <Bot className="h-3 w-3" /> AI Agent
                     </Badge>
                   )}
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={handoffBusy}
+                    onClick={toggleHandoff}
+                    title={
+                      activeConvo.handoff
+                        ? "Kembalikan percakapan ini ke AI agent (AI balas lagi)"
+                        : "Alihkan percakapan ini ke manusia (AI diam sampai dibatalkan)"
+                    }
+                  >
+                    {activeConvo.handoff ? (
+                      <>
+                        <Bot className="h-3.5 w-3.5" /> Aktifkan AI
+                      </>
+                    ) : (
+                      <>
+                        <UserRound className="h-3.5 w-3.5" /> Alihkan ke Manusia
+                      </>
+                    )}
+                  </Button>
                   {activeConvo.status !== "resolved" && (
                     <Button variant="outline" size="sm" onClick={resolve}>
                       <CheckCircle2 className="h-3.5 w-3.5 text-success" /> Selesai

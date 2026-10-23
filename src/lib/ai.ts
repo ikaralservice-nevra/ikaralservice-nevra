@@ -121,7 +121,13 @@ export async function callChat(
     const baseUrl =
       provider === "deepseek" ? "https://api.deepseek.com" : "https://api.openai.com/v1";
     const isGpt5 = provider === "openai" && /^gpt-(5|6)/.test(model);
-    const isDsReasoning = provider === "deepseek" && /^(deepseek-flash|deepseek-v4-(flash|pro))$/.test(model);
+    // 20 Okt 2026 (perintah Kapten): deepseek-v4-flash-vision-exp juga model
+    // REASONING (mengembalikan reasoning_content). Sebelumnya tidak masuk pola →
+    // budget token terlalu kecil (400 / 120) habis untuk reasoning, content
+    // kosong/terpotong: balasan aneh & follow-up nudge tidak pernah terkirim.
+    const isDsReasoning =
+      provider === "deepseek" &&
+      /^(deepseek-flash|deepseek-v4-(flash|pro|flash-vision-exp))$/.test(model);
     const messages: { role: string; content: string }[] = [
       { role: "system", content: system },
       ...prior.map((h) => ({ role: h.role, content: h.content })),

@@ -67,7 +67,10 @@ export async function GET(
 
   const format = (req.nextUrl.searchParams.get("format") ?? "png").toLowerCase();
   if (format === "html") {
-    const html = await buildStikerHtml(input, id);
+    // 17 Okt 2026 (perintah Kapten): autoprint=1 → window.print() otomatis
+    // (dipakai Print Center untuk mencetak stiker thermal TANPA klik manual).
+    const autoprint = (req.nextUrl.searchParams.get("autoprint") ?? "") === "1";
+    const html = await buildStikerHtml(input, id, autoprint);
     return new NextResponse(html, {
       headers: { "Content-Type": "text/html; charset=utf-8" },
     });

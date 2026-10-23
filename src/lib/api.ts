@@ -320,6 +320,12 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ status }),
     }),
+  // 15 Okt 2026 (perintah Kapten): kontrol handoff dari UI.
+  updateConversationHandoff: (id: string, handoff: boolean) =>
+    request<{ conversation: Conversation }>(`/api/conversations/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ handoff }),
+    }),
   sendMessage: (id: string, body: string) =>
     request<{ message: ChatMessage }>(`/api/conversations/${id}/messages`, {
       method: "POST",
