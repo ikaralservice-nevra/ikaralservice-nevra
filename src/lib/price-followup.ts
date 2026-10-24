@@ -16,6 +16,9 @@ export const PRICE_FOLLOWUP_STAGE1_TEXT =
 export const STAGE2_DELAY_MS = 5 * 60 * 1000; // "beberapa menit"
 const STAGE3_HOUR_WITA = 10; // besok pagi 10:00–11:30 WITA
 const STAGE3_SPREAD_MIN = 90;
+/** 24 Okt 2026 (perintah Kapten): follow-up tahap 3 (tanya "sudah/belum")
+ *  hanya dikirim s.d. jam 19:00 WITA — lewat itu, jadwal dibatalkan. */
+export const STAGE3_LATEST_HOUR_WITA = 19;
 
 const PRICE_WORD =
   /\b(harga|harganya|berapa|brp|biaya|tarif|ongkos|estimasi|estimate|price|hrg)\b/i;

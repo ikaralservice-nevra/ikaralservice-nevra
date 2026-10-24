@@ -27,12 +27,12 @@ import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
 import { buildProdukPriceContext, resolveProdukForOrder, searchProdukCatalog, fetchProdukImageBase64, searchProdukAlternatives } from "./produk-pricelist";
 import {
-  isServicePriceQuestion,
   replyCarriesPrice,
   schedulePriceFollowUps,
   cancelPriceFollowUps,
   ensurePriceFollowUpTable,
   PRICE_FOLLOWUP_STAGE1_TEXT,
+  STAGE3_LATEST_HOUR_WITA,
 } from "./price-followup";
 import { checkServiceArea, nearestStore, distanceLabel } from "./nevra-cod/geo";
 import { estimateOngkir } from "./nevra-cod/ongkir";
@@ -2514,11 +2514,10 @@ async function maybeAutoReply(
         lastText = finalText;
         // 20 Okt 2026 (perintah Kapten): pertanyaan harga SERVICE → jadwalkan
         // follow-up (4–7 dtk nego teknisi, beberapa menit, lalu besok 1x).
-        if (
-          !agentAllowsAction(agent, "create_order") &&
-          isServicePriceQuestion(body) &&
-          replyCarriesPrice(finalText)
-        ) {
+        // 24 Okt 2026 (perintah Kapten): protokol konsultasi — harga bisa
+        // diberikan di pesan lanjutan (tanpa kata "harga" di pesan customer),
+        // jadi pemicu follow-up = balasan AI benar-benar memuat angka harga.
+        if (!agentAllowsAction(agent, "create_order") && replyCarriesPrice(finalText)) {
           try {
             schedulePriceFollowUps(db, {
               conversationId: convoId,
@@ -4059,6 +4058,10 @@ export async function runPriceFollowUpLoop(): Promise<void> {
         if (!agent) { cancel(); continue; }
         if (agentAllowsAction(agent, "create_order")) { cancel(); continue; }
         if (!isWithinAgentSchedule(agent)) continue;
+        // 24 Okt 2026 (perintah Kapten): tahap 3 (tanya "sudah/belum") hanya
+        // dikirim s.d. jam 19:00 WITA — lewat itu, batalkan (anti spam malam).
+        const witaHourNow = (new Date().getUTCHours() + 8) % 24;
+        if (stage === 3 && witaHourNow >= STAGE3_LATEST_HOUR_WITA) { cancel(); continue; }
         if (stage >= 2 && isRestHour()) {
           const next = toNextOpenTime(new Date());
           if (next.getTime() > Date.now()) {
@@ -4106,8 +4109,8 @@ export async function runPriceFollowUpLoop(): Promise<void> {
           );
           const prompt =
             stage === 2
-              ? "Pelanggan belum membalas setelah menanyakan harga service. Kirim SATU follow-up singkat & natural (maks 2 kalimat): tanyakan kondisi unitnya atau tawarkan cek langsung di store supaya estimasi lebih tepat. Jangan mengulang angka harga, jangan bertanya balik soal harga sudah termasuk sparepart atau jasa (itu sudah dijawab), tanpa emoji berlebihan."
-              : "Sudah sehari pelanggan belum membalas. Kirim SATU follow-up terakhir yang sopan (maks 2 kalimat): tawarkan bantuan atau jadwal cek unit di store, tanpa memaksa dan tanpa mengulang angka harga.";
+              ? "Pelanggan belum membalas setelah estimasi harga service diberikan. Kirim SATU follow-up singkat & natural (maks 2 kalimat): tanyakan kondisi unitnya atau tawarkan cek langsung di store supaya estimasi lebih tepat — boleh singgung bahwa jadwal/nomor antrean bisa dibuatkan sekarang. Jangan mengulang angka harga, jangan menanyakan hal yang sudah dijawab, tanpa emoji berlebihan."
+              : "Sudah sehari pelanggan belum membalas. Kirim SATU follow-up sopan (maks 2 kalimat) yang menanyakan apakah unitnya SUDAH dicek/dikerjakan atau BELUM, dengan santai menawarkan bantuan membuatkan jadwal/nomor antrean kalau belum. Jangan mengulang angka harga, jangan memaksa.";
           const reply = await callChat(provider, model, system, prompt, 160, 0.7, history).catch(
             () => null
           );
