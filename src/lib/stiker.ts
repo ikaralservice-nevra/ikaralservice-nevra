@@ -220,25 +220,27 @@ export async function buildStikerHtml(input: StikerInput, orderId: string, autop
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>STIKER ${esc(input.code)}</title>
 <style>
-  @page { size: 80mm auto; margin: 0; }
+  /* 26 Okt 2026 (perintah Kapten): kertas stiker thermal 79 x 89 mm. */
+  @page { size: 79mm 89mm; margin: 0; }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 79mm; height: 89mm; }
   body { color:#111; background:#fff; font-family: 'DejaVu Sans Mono','Courier New',monospace; }
-  #print { width: 80mm; margin: 0 auto; padding: 3mm 3mm; font-size: 11px; line-height: 1.35; }
-  .c { text-align: center; } .b { font-weight: bold; } .muted { color:#555; }
-  .sep { border-top: 1px dashed #000; margin: 5px 0; }
-  .row { display:flex; justify-content:space-between; gap:8px; }
+  #print { width: 79mm; height: 89mm; padding: 2mm 2.5mm; font-size: 8.5px; line-height: 1.22; overflow: hidden; }
+  .c { text-align: center; } .b { font-weight: bold; } .muted { color:#444; }
+  .sep { border-top: 1px dashed #000; margin: 2.2px 0; }
+  .row { display:flex; justify-content:space-between; gap:6px; }
   .row span:first-child { overflow-wrap:anywhere; }
   .sub { color:#333; }
-  .lunas { text-align:center; font-size:16px; font-weight:bold; letter-spacing:1px; margin:6px 0; }
-  .qr { text-align:center; margin:6px 0 2px; }
-  .tools { text-align:center; margin:8px 0; }
-  .tools button { font-size:14px; padding:6px 14px; cursor:pointer; }
+  .lunas { text-align:center; font-size:12px; font-weight:bold; letter-spacing:.5px; margin:3px 0; }
+  .qr { text-align:center; margin:3px 0 1px; }
+  .tools { text-align:center; margin:6px 0; }
+  .tools button { font-size:13px; padding:5px 12px; cursor:pointer; }
   @media print { .tools { display:none; } }
 </style></head>
 <body><div id="print">
-  <div class="c b" style="font-size:15px">iKARAL PROFESSIONAL SERVICE</div>
-  <div class="c muted" style="font-size:10px">${esc(input.storeLine || "")}</div>
-  <div class="c muted" style="font-size:10px">Tel: ${esc(fmtPhone(input.phone))}</div>
+  <div class="c b" style="font-size:11.5px">iKARAL PROFESSIONAL SERVICE</div>
+  <div class="c muted" style="font-size:7.5px">${esc(input.storeLine || "")}</div>
+  <div class="c muted" style="font-size:7.5px">Tel: ${esc(fmtPhone(input.phone))}</div>
   <div class="sep"></div>
   <div class="row"><span class="b">No.</span><span class="b">${esc(input.code)}</span></div>
   <div class="row"><span class="muted">Tgl</span><span>${esc(fmtDateWita(input.createdAt))}</span></div>
@@ -250,13 +252,13 @@ export async function buildStikerHtml(input: StikerInput, orderId: string, autop
   <div class="row"><span>Subtotal</span><span>${fmtRp(input.subtotal)}</span></div>
   ${Number(input.shipping) > 0 ? `<div class="row"><span>Ongkir</span><span>${fmtRp(input.shipping)}</span></div>` : ""}
   ${Number(input.discount) > 0 ? `<div class="row"><span>Diskon</span><span>-${fmtRp(input.discount)}</span></div>` : ""}
-  <div class="row b" style="font-size:13px"><span>TOTAL</span><span>${fmtRp(input.total)}</span></div>
+  <div class="row b" style="font-size:10.5px"><span>TOTAL</span><span>${fmtRp(input.total)}</span></div>
   <div class="row"><span class="muted">Bayar</span><span>${esc(String(input.paymentMethod || "COD").toUpperCase())}</span></div>
   <div class="sep"></div>
   <div class="lunas" style="color:${lunas ? "#0b6b2f" : "#8a1414"}">${lunas ? "*** LUNAS ***" : "*** BELUM DIBAYAR ***"}</div>
-  <div class="qr"><img src="${qrData}" width="110" height="110" alt="QR ${esc(input.code)}"><div class="muted" style="font-size:9px">Scan untuk cek pesanan</div></div>
-  <div class="c b" style="font-size:14px; margin-top:6px">TERIMA KASIH!</div>
-  <div class="c muted" style="font-size:9px">Dicetak: ${esc(fmtDateWita(input.printedAt))} WITA</div>
+  <div class="qr"><img src="${qrData}" width="68" height="68" alt="QR ${esc(input.code)}"><div class="muted" style="font-size:6.5px">Scan untuk cek pesanan</div></div>
+  <div class="c b" style="font-size:10px; margin-top:2px">TERIMA KASIH!</div>
+  <div class="c muted" style="font-size:6.5px">Dicetak: ${esc(fmtDateWita(input.printedAt))} WITA</div>
   <div class="tools">
     <button onclick="window.print()">🖨️ CETAK STIKER</button>
   </div>

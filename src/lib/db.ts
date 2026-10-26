@@ -562,6 +562,11 @@ export function ensureSchema() {
   addColumnIfMissing(conn, "customers", "broadcast_consent_at", "broadcast_consent_at TEXT");
   addColumnIfMissing(conn, "customers", "broadcast_consent_source", "broadcast_consent_source TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "orders", "device_id", "device_id TEXT NOT NULL DEFAULT ''");
+  // 26 Okt 2026: stiker thermal (belum bayar & LUNAS dicetak terpisah).
+  addColumnIfMissing(conn, "orders", "printed_at", "printed_at TEXT");
+  addColumnIfMissing(conn, "orders", "printed_by", "printed_by TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "orders", "lunas_printed_at", "lunas_printed_at TEXT");
+  addColumnIfMissing(conn, "orders", "lunas_printed_by", "lunas_printed_by TEXT NOT NULL DEFAULT ''");
   // 08 Sep 2026: follow-up order otomatis (20-35 mnt) & terima kasih + video unboxing.
   addColumnIfMissing(conn, "orders", "followup_sent_at", "followup_sent_at TEXT");
   addColumnIfMissing(conn, "orders", "thanks_sent_at", "thanks_sent_at TEXT");

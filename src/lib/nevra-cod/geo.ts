@@ -85,14 +85,14 @@ export const STORES: StoreInfo[] = [
     name: "iKaral Apple Service Palu",
     address: "Jl. H. Hayun, Besusu Bar., Kec. Palu Tim., Kota Palu, Sulawesi Tengah 94231",
     point: { lat: -0.8920965, lng: 119.8677103 },
-    mapsUrl: "https://maps.app.goo.gl/kbfwwjfe24PYCnTs6",
+    mapsUrl: "https://maps.app.goo.gl/FXbFDnYbWLgbCZEk7",
   },
   {
     id: "tondano",
     name: "Apple Service Tondano",
     address: "JL. Sam Ratulangi Lingkar I, Wawalintouan, Ranowangko, Tondano Timur, Minahasa, Sulawesi Utara",
-    point: { lat: 1.3028327, lng: 124.9114041 },
-    mapsUrl: "https://maps.app.goo.gl/ZUo7JCnGpcBiZKpe8",
+    point: { lat: 1.3026838, lng: 124.9113918 },
+    mapsUrl: "https://maps.app.goo.gl/uBUTDo1KwjmWy17q8",
   },
 ];
 
@@ -112,4 +112,26 @@ export function nearestStore(p: GeoPoint): { store: StoreInfo; distanceM: number
     }
   }
   return { store: best, distanceM: bestD };
+}
+
+/** Toko berdasarkan label line WA (device.store) — 26 Okt 2026, perintah Kapten.
+ *  Satu nomor Tondano, satu nomor Palu: pickup ojol WAJIB ikut toko line,
+ *  bukan toko terdekat dari titik customer. */
+export function storeForDevice(storeLabel: string | undefined | null): StoreInfo | undefined {
+  const t = String(storeLabel ?? "").toLowerCase();
+  if (/(tondano|manado|sulut)/.test(t)) return STORES.find((s) => s.id === "tondano");
+  if (/(palu|sulteng|pusat|admin)/.test(t)) return STORES.find((s) => s.id === "palu");
+  return undefined;
+}
+
+/** Toko efektif: ikut line WA bila jelas; kalau label kosong, pakai terdekat. */
+export function resolveStoreForCustomer(
+  p: GeoPoint,
+  storeLabel?: string | null
+): { store: StoreInfo; distanceM: number } {
+  const byDevice = storeForDevice(storeLabel);
+  if (byDevice) {
+    return { store: byDevice, distanceM: haversineMeters(p, byDevice.point) };
+  }
+  return nearestStore(p);
 }

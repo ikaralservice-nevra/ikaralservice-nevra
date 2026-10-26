@@ -8,6 +8,7 @@ interface QueueItem {
   code: string;
   status: string;
   codState: string;
+  printKind?: string;
   total: number;
   customerName: string;
   createdAt: string;
@@ -22,6 +23,8 @@ interface QueueItem {
  */
 export default function PrintCenterPage() {
   const router = useRouter();
+  // 26 Okt 2026 (perintah Kapten): auto-print WAJIB nyala sendiri setelah PC
+  // kasir dibuka/restart — status disimpan di localStorage, bukan toggle manual.
   const [running, setRunning] = useState(false);
   const [items, setItems] = useState<QueueItem[]>([]);
   const [log, setLog] = useState<string[]>([]);
@@ -48,7 +51,9 @@ export default function PrintCenterPage() {
       if (list.length && !busyRef.current && iframeRef.current) {
         const first = list[0];
         busyRef.current = true;
-        addLog(`🖨️ Print stiker ${first.code} — ${first.customerName}`);
+        addLog(
+          `🖨️ Print stiker ${first.code} (${first.printKind === "lunas" ? "LUNAS" : "BELUM DIBAYAR"}) — ${first.customerName}`
+        );
         iframeRef.current.src = first.stikerUrl;
         // Halaman stiker menandai printed_at & memanggil window.print() otomatis.
         // Beri jeda sebelum lanjut ke antrian berikutnya.
@@ -63,9 +68,24 @@ export default function PrintCenterPage() {
   }, [addLog, router]);
 
   useEffect(() => {
+    try {
+      const saved = localStorage.getItem("ikaral-print-autoprint");
+      // Default AUTO-PRINT NYALA saat halaman pertama kali dibuka.
+      setRunning(saved === null ? true : saved === "1");
+    } catch {
+      setRunning(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("ikaral-print-autoprint", running ? "1" : "0");
+    } catch {
+      /* localStorage opsional */
+    }
     if (!running) return;
     void poll();
-    const t = setInterval(() => void poll(), 6000);
+    const t = setInterval(() => void poll(), 3000);
     return () => clearInterval(t);
   }, [running, poll]);
 
@@ -115,7 +135,18 @@ export default function PrintCenterPage() {
             <tbody>
               {items.map((it) => (
                 <tr key={it.id} className="border-t">
-                  <td className="py-2 font-mono">{it.code}</td>
+                  <td className="py-2 font-mono">
+                    {it.code}
+                    <span
+                      className={`ml-2 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                        it.printKind === "lunas"
+                          ? "bg-green-100 text-green-700"
+                          : "bg-red-100 text-red-700"
+                      }`}
+                    >
+                      {it.printKind === "lunas" ? "LUNAS" : "BELUM BAYAR"}
+                    </span>
+                  </td>
                   <td className="py-2">{it.customerName}</td>
                   <td className="py-2">Rp{Number(it.total).toLocaleString("id-ID")}</td>
                   <td className="py-2">{it.codState}</td>

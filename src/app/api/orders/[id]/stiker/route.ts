@@ -3,6 +3,7 @@ import { requireAuth } from "@/lib/auth";
 import { initDb } from "@/lib/init";
 import { getDb } from "@/lib/db";
 import { buildStikerPng, buildStikerHtml } from "@/lib/stiker";
+import { storeForDevice } from "@/lib/nevra-cod/geo";
 
 export const dynamic = "force-dynamic";
 
@@ -42,7 +43,7 @@ export async function GET(
   const devRow = db
     .prepare(`SELECT number, store FROM devices WHERE id = ?`)
     .get(String(order.device_id ?? "")) as { number?: string; store?: string } | undefined;
-  const isSulut = /manado|tondano/i.test(String(devRow?.store ?? ""));
+  const isSulut = storeForDevice(String(devRow?.store ?? ""))?.id === "tondano";
 
   const input = {
     code: String(order.code ?? id),

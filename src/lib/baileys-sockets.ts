@@ -34,7 +34,7 @@ import {
   PRICE_FOLLOWUP_STAGE1_TEXT,
   STAGE3_LATEST_HOUR_WITA,
 } from "./price-followup";
-import { checkServiceArea, nearestStore, distanceLabel } from "./nevra-cod/geo";
+import { checkServiceArea, nearestStore, distanceLabel, resolveStoreForCustomer, storeForDevice } from "./nevra-cod/geo";
 import { estimateOngkir } from "./nevra-cod/ongkir";
 import { buildOjolMessage } from "./nevra-cod/ojol";
 import {
@@ -554,6 +554,9 @@ const NOISE_KW_RE =
 // 04 Sep 2026: cooldown sinyal restock per customer (30 menit) — hindari banjir Telegram.
 const productMissingCooldown = new Map<string, number>();
 
+// 26 Okt 2026: gambar alur COD maksimal sekali per percakapan (anti-spam).
+const alurSentConvos = new Set<string>();
+
 /** Deteksi kategori produk yang ditanyakan pelanggan (via katalog live). */
 function detectPriceCategory(db: ReturnType<typeof getDb>, body: string): string | null {
   const p = findProduct(db, body);
@@ -938,7 +941,7 @@ export async function sendOrderNota(
     const devRow = db
       .prepare(`SELECT number, store FROM devices WHERE id = ?`)
       .get(deviceId) as { number?: string; store?: string } | undefined;
-    const isSulut = /manado|tondano/i.test(String(devRow?.store ?? ""));
+    const isSulut = storeForDevice(String(devRow?.store ?? ""))?.id === "tondano";
     const storeInfo = isSulut
       ? "ikaral tondano\njl. sam ratulangi lingkar i, wawalintouan, tondano timur"
       : "ikaral palu\njl. haji hayun, besusu bar., palu timur";
@@ -1020,7 +1023,7 @@ async function sendOrderKupon(
     const devRow = db
       .prepare(`SELECT number, store FROM devices WHERE id = ?`)
       .get(deviceId) as { number?: string; store?: string } | undefined;
-    const isSulut = /manado|tondano/i.test(String(devRow?.store ?? ""));
+    const isSulut = storeForDevice(String(devRow?.store ?? ""))?.id === "tondano";
     const png = await buildKuponPng({
       code: String(order.code ?? ""),
       createdAt: String(order.created_at ?? new Date().toISOString()),
@@ -1413,7 +1416,12 @@ async function handleCodMessage(
   db.prepare(`UPDATE customers SET lat = ?, lng = ? WHERE id = ?`).run(geo.lat, geo.lng, customerId);
 
   const area = checkServiceArea(geo);
-  const near = nearestStore(geo);
+  // 26 Okt 2026 (perintah Kapten): pickup OJOL ikut toko LINE WA (satu nomor
+  // Tondano, satu nomor Palu), bukan toko terdekat dari titik customer.
+  const devStoreRow = db.prepare(`SELECT store FROM devices WHERE id = ?`).get(deviceId) as
+    | { store?: string }
+    | undefined;
+  const near = resolveStoreForCustomer(geo, devStoreRow?.store);
   const distText = distanceLabel(near.distanceM);
 
   if (!area.ok) {
@@ -2198,7 +2206,7 @@ async function maybeAutoReply(
     if (String(info?.kind ?? "") === "location" && info?.geo) {
       extraContext +=
         `\n\n[SISTEM — SHARE LOKASI DITERIMA] Customer baru saja mengirim lokasinya ` +
-        `(terdekat dari ${nearestStore(info.geo).store.name}). JIKA produk & jumlah sudah disepakati di percakapan ini, ` +
+        `(toko ${resolveStoreForCustomer(info.geo, device?.store).store.name}). JIKA produk & jumlah sudah disepakati di percakapan ini, ` +
         `LANGSUNG tulis baris ORDER: <nama produk persis dari katalog>|<jumlah>. JANGAN minta lokasi lagi.`;
     }
 
@@ -2209,7 +2217,9 @@ async function maybeAutoReply(
       const storeAddr = devStore.toLowerCase().includes("manado")
         ? "Jl. Sam Ratulangi No.245, Kembuan, Tondano Timur, Minahasa (Manado/Tondano)"
         : "Jl. H. Hayun, Besusu Barat, Palu Timur, Sulteng (sebelah Upnormal Café) — Palu";
-      extraContext += `\n\nLINE WA INI = TOKO ${devStore}. Untuk panduan pengiriman ojol/COD, pakai alamat penjemputan: ${storeAddr}.`;
+      const lineStore = storeForDevice(devStore);
+      const mapsLine = lineStore?.mapsUrl ? ` Link lokasi toko (kirim bila customer minta arah/lokasi): ${lineStore.mapsUrl}.` : "";
+      extraContext += `\n\nLINE WA INI = TOKO ${devStore}. Untuk panduan pengiriman ojol/COD, pakai alamat penjemputan: ${storeAddr}.${mapsLine}`;
     }
 
     // 30 Agu 2026: TRIGGER ORDER (SERLOK / KONFIRMASI ORDER / ORDER JADI) —
@@ -2376,7 +2386,7 @@ async function maybeAutoReply(
         "Maaf kak, fotonya belum bisa saya buka 🙏 Boleh ketikkan keterangannya (mis. jenis kerusakan atau nama produk) biar saya bantu?";
     }
     const rawText = reply ? String(reply).trim() : "";
-    let { cleanText, orderDirective, addressDirective, imageDirectives, negoDirective } = extractOrderDirective(rawText);
+    let { cleanText, orderDirective, addressDirective, imageDirectives, negoDirective, alurDirective } = extractOrderDirective(rawText);
     // 20 Okt 2026 (perintah Kapten): share-location TANPA order tertunda.
     // Dulu AI bisa menjawab "pesanannya sudah saya buatkan" padahal tidak ada
     // baris ORDER & tidak ada order di DB. Paksa model menulis ORDER dari
@@ -2457,7 +2467,7 @@ async function maybeAutoReply(
         }
       }
     }
-    if (!cleanText && !orderDirective && !addressDirective && !negoDirective && imageDirectives.length === 0) return;
+    if (!cleanText && !orderDirective && !addressDirective && !negoDirective && imageDirectives.length === 0 && !alurDirective) return;
 
     // 29 Agu 2026: LAPISAN KEAMANAN — agent tidak boleh bocorkan modal/margin/untung.
     let finalText = cleanText;
@@ -2531,6 +2541,32 @@ async function maybeAutoReply(
             /* follow-up opsional — jangan gagalkan balasan */
           }
         }
+      }
+    }
+
+    // 26 Okt 2026 (perintah Kapten): gambar alur belanja COD — hanya bila
+    // customer terlihat bingung (direktif ALUR: COD), maksimal 1x/percakapan.
+    if (alurDirective && !alurSentConvos.has(convoId)) {
+      try {
+        const fs = await import("node:fs");
+        const pathMod = await import("node:path");
+        const alurPath = pathMod.join(process.cwd(), "public", "uploads", "alur-cod-ikaral.png");
+        if (fs.existsSync(alurPath)) {
+          const b64 = fs.readFileSync(alurPath).toString("base64");
+          const okAlur = await sendProductImage(
+            deviceId,
+            fromJid,
+            `data:image/png;base64,${b64}`,
+            "Alur belanja COD iKARAL 🛍️\n1) Pilih barang → 2) Chat AI → 3) Kirim lokasi → 4) Nota & pilih ojol → 5) Ojol ambil di toko, kakak bayar ke ojol saat barang diterima."
+          );
+          if (okAlur) {
+            alurSentConvos.add(convoId);
+            persistOutMessage(db, convoId, "🖼️ Gambar alur belanja COD", String(agent.name ?? "AI"), deviceId, "image", String(agent.id ?? ""));
+            sentAny = true;
+          }
+        }
+      } catch {
+        /* gambar alur opsional — jangan gagalkan balasan */
       }
     }
 
@@ -2710,7 +2746,7 @@ async function maybeAutoReply(
               .prepare(`SELECT lat, lng FROM customers WHERE id = ? AND lat IS NOT NULL`)
               .get(customerId) as { lat: number; lng: number } | undefined;
             if (custLoc && order) {
-              const near = nearestStore(custLoc);
+              const near = resolveStoreForCustomer(custLoc, device?.store);
               const ojolMsg = buildOjolMessage({
                 storeName: near.store.name,
                 storeAddress: near.store.address,
@@ -3158,11 +3194,14 @@ function extractOrderDirective(text: string): {
   addressDirective: string | null;
   imageDirectives: string[];
   negoDirective: { name: string; price: number } | null;
+  alurDirective: boolean;
 } {
   const m = text.match(/ORDER\s*:\s*([^|\n]+)\s*\|\s*(\d+)/i);
   const am = text.match(/ALAMAT\s*:\s*(.+)/i);
   const nm = text.match(/NEGO\s*:\s*([^|\n]+)\s*\|\s*([0-9][0-9.,]*)/i);
   const imgs = [...text.matchAll(/^GAMBAR\s*:\s*(.+)$/gim)].map((x) => x[1].trim()).filter(Boolean);
+  // 26 Okt 2026: kirim gambar alur COD hanya saat customer bingung.
+  const alur = /^\s*ALUR\s*:\s*COD\s*$/im.test(text);
   let clean = text;
   if (m) clean = clean.replace(m[0], "");
   if (am) clean = clean.replace(am[0], "");
@@ -3173,7 +3212,7 @@ function extractOrderDirective(text: string): {
   // 20 Okt 2026 (perintah Kapten): buang SEMUA sisa baris direktif internal —
   // termasuk format tidak valid seperti "NEGO: nama" tanpa harga — supaya
   // tidak pernah bocor/terkirim ke pelanggan.
-  clean = clean.replace(/^\s*(ORDER|NEGO|ALAMAT|GAMBAR)\s*:.*$/gim, "").trim();
+  clean = clean.replace(/^\s*(ORDER|NEGO|ALAMAT|GAMBAR|ALUR)\s*:.*$/gim, "").trim();
   return {
     cleanText: clean.trim(),
     orderDirective: m
@@ -3184,6 +3223,7 @@ function extractOrderDirective(text: string): {
     negoDirective: nm
       ? { name: nm[1].trim(), price: Number(String(nm[2]).replace(/[.,]/g, "")) || 0 }
       : null,
+    alurDirective: alur,
   };
 }
 
@@ -3310,7 +3350,10 @@ async function tryCreateOrderFromAi(
       .get(customerId) as { lat?: number; lng?: number } | undefined;
     if (locRow && locRow.lat != null && locRow.lng != null) {
       custLoc = locRow;
-      const near = nearestStore({ lat: Number(locRow.lat), lng: Number(locRow.lng) });
+      const devStoreRow2 = db.prepare(`SELECT store FROM devices WHERE id = ?`).get(deviceId) as
+        | { store?: string }
+        | undefined;
+      const near = resolveStoreForCustomer({ lat: Number(locRow.lat), lng: Number(locRow.lng) }, devStoreRow2?.store);
       const est = estimateOngkir(near.distanceM);
       distM = Math.round(near.distanceM);
       ongkirAmt = est.amount;
@@ -3526,11 +3569,20 @@ ${dataAccess.product_media ? "GAMBAR PRODUK: foto hanya dari data stok internal.
 ALAMAT (23 Agu 2026): baris ALAMAT: <alamat lengkap> HANYA untuk alamat PENGIRIMAN MILIK PELANGGAN (jalan/kelurahan/kecamatan/kota tujuan kirim). JANGAN PERNAH menulis alamat toko/penjemputan (Jl. H. Hayun, Sam Ratulangi, Tadulako, Upnormal Café) sebagai ALAMAT: — alamat toko cukup ditulis sebagai teks biasa. Saat membuat order, WAJIB minta alamat lengkap pelanggan kalau belum ada.
 Jika pelanggan jelas ingin MEMBELI, nama produk persis ada di data stok internal dengan stok >0, dan jumlah sudah jelas/terkonfirmasi, akhiri balasan dengan baris tersendiri: ORDER: <nama produk persis dari data>|<jumlah>. Jangan tulis ORDER jika stok 0/tidak jelas, produk tidak ditemukan, atau jumlah belum jelas; jangan membuat order berdasarkan data lama.`
   );
+    parts.push(
+      `CARA BERPIKIR (WAJIB — 26 Okt 2026, perintah Kapten): sebelum membalas, pahami dulu maksud customer, cek data stok yang tersedia, lalu tentukan SATU langkah berikutnya menuju pesanan. Jangan menjawab dengan template atau mengulang pertanyaan yang sudah dijawab. Ajukan maksimal satu pertanyaan per balasan, tunggu jawabannya, lalu lanjut. Kaitkan jawaban dengan kebutuhan customer (mis. "yang ini cocok buat tipe kakak"), bukan sekadar daftar barang. Kalau customer ragu, cari satu alasan keberatannya (harga, cocok/tidak, ongkir, takut barang) lalu jawab keberatan itu dengan tenang.`
+    );
+    parts.push(
+      `DORONG BELANJA (WAJIB — 26 Okt 2026, perintah Kapten): setiap balasan yang membahas produk HARUS diakhiri SATU ajakan menuju pesanan — bukan berhenti di info harga. Contoh: "mau saya siapkan sekarang kak?", "saya bantu sampai jadi pesanan ya kak, COD bayar pas barang sampai", "stoknya tinggal sedikit, mau saya kunci yang ini kak?". Gunakan alasan nyata dari data (stok benar-benar terbatas, ongkir, COD aman) — JANGAN mengarang promo/diskot/klaim palsu. Kalau customer menunda, tawarkan langkah kecil berikutnya (kirim foto, cek ongkir, kunci barang, minta lokasi). Maksimal satu ajakan per balasan, sopan dan natural — jangan memaksa kasar atau berulang-ulang.`
+    );
+    parts.push(
+      `ALUR COD (26 Okt 2026): kalau customer terlihat BINGUNG soal cara pesan/COD/ojol (bertanya "caranya gimana", "ojolnya gimana", "nanti bayarnya gimana", atau minta dijelaskan alurnya), jelaskan singkat 2-3 langkah lalu tulis baris tersendiri: ALUR: COD — sistem mengirim gambar alur belanja. Kirim maksimal sekali per percakapan, dan JANGAN kirim kalau customer tidak bingung.`
+    );
   } else {
     // 30 Agu 2026: agent CS (tanpa aksi buat_order) TIDAK boleh dapat blok
     // gaya SALES/ORDER — dulu di-inject ke SEMUA agent & merusak persona iKiko.
     parts.push(
-      `Customer saat ini: ${customerName}. PERAN CS (WAJIB — 30 Agu 2026): kamu CUSTOMER SERVICE murni, BUKAN sales. Fokus: layani pertanyaan service/perbaikan, komplain, tracking/status service, garansi. JANGAN menawarkan produk/sparepart/aksesoris untuk dijual, JANGAN menyebut harga jual produk utuh, JANGAN menulis baris ORDER/GAMBAR/ALAMAT, JANGAN minta transfer/pembayaran. Kalau customer ingin beli sparepart/produk, arahkan dengan sopan ke admin penjualan sesuai aturan handoff yang ada di knowledge kamu.`
+      `Customer saat ini: ${customerName}. PERAN CS (WAJIB — 30 Agu 2026): kamu CUSTOMER SERVICE murni, BUKAN sales. Fokus: layani pertanyaan service/perbaikan, komplain, tracking/status service, garansi. JANGAN menawarkan produk/sparepart/aksesoris untuk dijual, JANGAN menyebut harga jual produk utuh, JANGAN menulis baris ORDER/GAMBAR/ALAMAT, JANGAN minta transfer/pembayaran. Kalau customer ingin beli sparepart/produk, arahkan dengan sopan ke admin penjualan sesuai aturan handoff yang ada di knowledge kamu. LOKASI TOKO (26 Okt 2026): kalau customer minta alamat/arah/lokasi toko, kirim alamat dan link Google Maps toko dari konteks LINE WA INI (jangan mengarang link lain).`
     );
   }
   return parts.join("\n\n");
