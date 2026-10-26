@@ -373,6 +373,10 @@ export function ensureSchema() {
   addColumnIfMissing(conn, "gallery", "file_hash", "file_hash TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "gallery", "renamed_at", "renamed_at TEXT");
   addColumnIfMissing(conn, "gallery", "renamed_by", "renamed_by TEXT NOT NULL DEFAULT ''");
+  // 26 Okt 2026: impor foto dari produk.ikaral.id — simpan ID/SKU sumber untuk matching.
+  addColumnIfMissing(conn, "gallery", "external_id", "external_id TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "external_sku", "external_sku TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "external_name", "external_name TEXT NOT NULL DEFAULT ''");
   // 03 Sep 2026: gerbang izin tulis agent (transaksi) — default OFF utk keselamatan.
   addColumnIfMissing(conn, "settings", "agent_write_enabled", "agent_write_enabled INTEGER NOT NULL DEFAULT 0");
   // 12 Sep 2026: API key privat per AI agent, terenkripsi AES-256-GCM.
