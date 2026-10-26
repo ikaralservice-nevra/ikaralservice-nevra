@@ -359,6 +359,20 @@ export function ensureSchema() {
   // 03 Sep 2026: galeri multi-media (foto/video/audio/dokumen) — file besar disimpan di disk.
   addColumnIfMissing(conn, "gallery", "file_name", "file_name TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "gallery", "file_path", "file_path TEXT NOT NULL DEFAULT ''");
+  // 26 Okt 2026 (J3): label AI untuk galeri — dry-run dulu, rename di J4.
+  addColumnIfMissing(conn, "gallery", "original_name", "original_name TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "ai_name", "ai_name TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "ai_brand", "ai_brand TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "ai_category", "ai_category TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "ai_key_text", "ai_key_text TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "ai_confidence", "ai_confidence REAL NOT NULL DEFAULT 0");
+  addColumnIfMissing(conn, "gallery", "ai_raw", "ai_raw TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "ai_model", "ai_model TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "ai_processed_at", "ai_processed_at TEXT");
+  addColumnIfMissing(conn, "gallery", "review_status", "review_status TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "file_hash", "file_hash TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "renamed_at", "renamed_at TEXT");
+  addColumnIfMissing(conn, "gallery", "renamed_by", "renamed_by TEXT NOT NULL DEFAULT ''");
   // 03 Sep 2026: gerbang izin tulis agent (transaksi) — default OFF utk keselamatan.
   addColumnIfMissing(conn, "settings", "agent_write_enabled", "agent_write_enabled INTEGER NOT NULL DEFAULT 0");
   // 12 Sep 2026: API key privat per AI agent, terenkripsi AES-256-GCM.
