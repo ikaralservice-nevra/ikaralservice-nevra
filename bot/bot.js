@@ -246,6 +246,9 @@ const IMPORTANT_TYPES = new Set([
   "login_fail",
   "handoff",
   "order_paid",
+  "order_created",
+  "restock_needed",
+  "order_pending_location",
   "lead_hot",
   "order_big",
   "rude_words",
@@ -384,7 +387,7 @@ async function pollEvents() {
       }
       let icon = {
         login: "✅", login_fail: "🚨", order_paid: "💵", handoff: "🫂",
-        lead_hot: "🔥", order_big: "💰", order_created: "🛒", product_missing: "🔍",
+        lead_hot: "🔥", order_big: "💰", order_created: "🛒", restock_needed: "📦", product_missing: "🔍",
         rude_words: "🤬", spam_attempt: "🚫", command_attempt: "🧨",
         angry_customer: "😡", want_human: "👤", disappointed: "😞",
         ai_no_response: "🤖",

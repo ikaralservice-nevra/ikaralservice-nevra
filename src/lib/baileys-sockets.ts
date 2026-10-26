@@ -545,7 +545,6 @@ function describeMessage(content: unknown): {
  *  + riwayat order → panggil provider → eksekusi ORDER bila diminta → balas nyata.
  *  Aman: tidak pernah throw, ada rate-limit 15 detik per percakapan. */
 // ── F1 SALES ENGINE (23 Agu 2026): kuota anti-spam harga ────────────────
-const PRICE_QUOTA_MAX = 3; // maks 3x tanya harga per kategori per hari
 
 // 04 Sep 2026: kata obrolan biasa JANGAN dianggap kata cari produk (memicu spam sinyal restock).
 const NOISE_KW_RE =
@@ -563,15 +562,6 @@ function detectPriceCategory(db: ReturnType<typeof getDb>, body: string): string
   return p ? String(p.category ?? "Umum") : null;
 }
 
-/** Sisa kuota tanya harga (reset otomatis per 24 jam). */
-function getPriceQuota(db: ReturnType<typeof getDb>, customerId: string, category: string): number {
-  const row = db
-    .prepare(`SELECT count, updated_at FROM price_queries WHERE customer_id = ? AND category = ?`)
-    .get(customerId, category) as { count: number; updated_at: string } | undefined;
-  if (!row) return 0;
-  if (row.updated_at && Date.now() - new Date(row.updated_at).getTime() > 24 * 3600 * 1000) return 0;
-  return Number(row.count ?? 0);
-}
 
 /** Naikkan kuota tanya harga untuk customer+kategori (upsert). */
 function incPriceQuota(db: ReturnType<typeof getDb>, customerId: string, category: string) {
@@ -1730,10 +1720,10 @@ async function maybeAutoReply(
           cTags = cTags.filter((t) => t.type !== "pending_cs_area");
           db.prepare(`UPDATE conversations SET tags = ? WHERE id = ?`).run(JSON.stringify(cTags), convoId);
           if (masArea || manadoArea || paluArea) {
-            let csNum = "6281285000239";
+            let csNum = "6282159951988";
             let csText =
               "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
-              "Silakan chat langsung ke wa.me/6281285000239 (CS iKARAL Palu), nanti dibantu detailnya 😊";
+              "Silakan chat langsung ke wa.me/6282159951988 (CS iKARAL Pusat/Palu), nanti dibantu detailnya 😊";
             if (masArea) {
               csNum = "6281355979791";
               csText =
@@ -1920,10 +1910,10 @@ async function maybeAutoReply(
         const masArea = /\bmas\b|kawasan mas|renovasi/i.test(bodyLow);
         const manadoArea = /manado|tondano|minahasa|sulut|bitung|kotamobagu|tomohon/i.test(bodyLow);
         const paluArea = /palu|poso|donggala|parigi|sigi|sulteng|sulawesi tengah/i.test(bodyLow);
-        let csNum = "6281285000239";
+        let csNum = "6282159951988";
         let csText =
           "Untuk urusan service & tracking nota itu tim CS iKiko yang handle ya kak 🙏 " +
-          "Silakan chat langsung ke wa.me/6281285000239 (CS iKARAL Palu), nanti dibantu detailnya 😊";
+          "Silakan chat langsung ke wa.me/6282159951988 (CS iKARAL Pusat/Palu), nanti dibantu detailnya 😊";
         if (masArea) {
           csNum = "6281355979791";
           csText =
@@ -1985,29 +1975,12 @@ async function maybeAutoReply(
       }
     }
 
-    // F1 (23 Agu 2026): KUOTA ANTI-SPAM HARGA — maks 3x tanya harga per
-    // kategori per pelanggan per hari. Setelah itu AI tidak sebut harga lagi.
+    // F1 (26 Okt 2026, perintah Kapten): kuota tanya harga TIDAK lagi memblokir.
+    // Dulu setelah 3 pesan yang menyebut kategori, sistem membalas "sudah saya
+    // sampaikan beberapa kali... mampir ke toko" — customer yang sedang memilih
+    // produk (mis. "yang lightning saja") ikut kena dan terasa kasar.
+    // Sekarang hanya dicatat untuk analitik; AI tetap melayani nego & closing.
     const quotaCategory = detectPriceCategory(db, body);
-    // 09 Okt 2026: pengisian data pesanan/lokasi BUKAN tanya harga — jangan kena kuota.
-    if (quotaCategory && !isFilledDataForm(body)) {
-      const q = getPriceQuota(db, customerId, quotaCategory);
-      if (q >= PRICE_QUOTA_MAX) {
-        const ready = await waitForDeviceConnected(deviceId, 5000);
-        if (ready) {
-          const msg =
-            `Kak, untuk harga produk ${quotaCategory} sudah saya sampaikan beberapa kali tadi ya 😊 ` +
-            `Silakan mampir langsung ke toko iKARAL atau hubungi admin kami untuk informasi lebih lanjut & penawaran terbaik 🙏`;
-          const sent = await sendTextMessage(deviceId, fromJid, msg);
-          if (sent) {
-            persistOutMessage(db, convoId, msg, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
-            db.prepare(
-              `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
-            ).run(msg, new Date().toISOString(), convoId);
-          }
-        }
-        return;
-      }
-    }
 
     // ── NEVRA COD (perintah Kapten 9 Okt 2026) ──────────────────────────────
     // Share-location = trigger struk + link OJOL; "minta struk/nota" = kirim ulang
@@ -3247,6 +3220,82 @@ function findProduct(
   return top && top.score >= 5 ? (top.product as unknown as Record<string, unknown>) : undefined;
 }
 
+/** Cari tugas restock yang masih terbuka (maks 6 jam) untuk customer+produk. */
+function restockTaskFor(
+  db: ReturnType<typeof getDb>,
+  customerId: string,
+  productName: string
+): Record<string, unknown> | undefined {
+  const since = new Date(Date.now() - 6 * 3600 * 1000).toISOString();
+  return db
+    .prepare(
+      `SELECT * FROM restock_tasks
+       WHERE customer_id = ? AND lower(product_name) = lower(?) AND status = 'open' AND created_at >= ?
+       ORDER BY created_at DESC LIMIT 1`
+    )
+    .get(customerId, productName, since) as Record<string, unknown> | undefined;
+}
+
+/** Buat/segarkan tugas restock + beri tahu admin (bot Telegram poll monitor_events). */
+function ensureRestockTask(
+  db: ReturnType<typeof getDb>,
+  opts: { customerId: string; deviceId: string; agentId: string; productName: string; qty: number }
+): void {
+  const now = new Date().toISOString();
+  const existing = restockTaskFor(db, opts.customerId, opts.productName);
+  if (existing) {
+    db.prepare(`UPDATE restock_tasks SET qty = ?, updated_at = ? WHERE id = ?`).run(
+      Math.max(1, Number(opts.qty) || 1),
+      now,
+      String(existing.id ?? "")
+    );
+    return;
+  }
+  const cust = db
+    .prepare(`SELECT name, wa FROM customers WHERE id = ?`)
+    .get(opts.customerId) as { name?: string; wa?: string } | undefined;
+  db.prepare(
+    `INSERT INTO restock_tasks (id, customer_id, device_id, agent_id, product_name, qty, status, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?)`
+  ).run(
+    `rst_${Math.random().toString(36).slice(2, 10)}`,
+    opts.customerId,
+    opts.deviceId,
+    opts.agentId,
+    opts.productName,
+    Math.max(1, Number(opts.qty) || 1),
+    now,
+    now
+  );
+  try {
+    monitorEvent(
+      "restock_needed",
+      `📦 STOK PERLU DICARI: ${opts.productName}`,
+      `${opts.productName} x${Math.max(1, Number(opts.qty) || 1)} · ${String(cust?.name ?? "Customer")} (${String(cust?.wa ?? "-")}) · line ${opts.deviceId}`,
+      opts
+    );
+  } catch {
+    /* notifikasi opsional */
+  }
+}
+
+/** Tandai tugas restock sudah menjadi order. */
+function markRestockOrdered(
+  db: ReturnType<typeof getDb>,
+  customerId: string,
+  productName: string,
+  orderId: string
+): void {
+  try {
+    db.prepare(
+      `UPDATE restock_tasks SET status = 'ordered', order_id = ?, updated_at = ?
+       WHERE customer_id = ? AND lower(product_name) = lower(?) AND status = 'open'`
+    ).run(orderId, new Date().toISOString(), customerId, productName);
+  } catch {
+    /* opsional */
+  }
+}
+
 /** Buat order dari direktif AI → kembalikan teks konfirmasi + id order.
  *  9 Okt 2026: agentId dicatat (agent yang kerja) + deal masuk memory harga. */
 async function tryCreateOrderFromAi(
@@ -3266,6 +3315,9 @@ async function tryCreateOrderFromAi(
   let productName = name;
   let price = 0;
   let stock = 0;
+  // 26 Okt 2026: order restock — stok 0 tapi tetap dilanjutkan, admin carikan
+  // barang ke toko lokal dalam 1–3 jam (perintah Kapten).
+  let restockOrder = false;
 
   if (useProdukApi) {
     // Order harus divalidasi ulang dengan stok/harga LIVE dari API, bukan snapshot lokal.
@@ -3288,14 +3340,24 @@ async function tryCreateOrderFromAi(
       };
     }
     if (live.stock <= 0) {
-      const alts = await searchProdukAlternatives([name], 3);
-      const altText = alts.length
-        ? ` Yang ready & fungsinya mirip: ${alts.map((a) => `${a.name} (${a.formattedPrice})`).join(", ")}.`
-        : "";
-      return {
-        msg: `Maaf kak, stok ${live.name} lagi kosong 🙏${altText} Mau saya bantu pilihkan yang lain?`,
-        orderId: null,
-      };
+      const task = restockTaskFor(db, customerId, live.name);
+      if (!task) {
+        ensureRestockTask(db, {
+          customerId,
+          deviceId,
+          agentId,
+          productName: live.name,
+          qty: Math.max(1, Number(qty) || 1),
+        });
+        return {
+          msg:
+            `Stok ${live.name} sedang saya siapkan kak, masuk sekitar 1–3 jam 🙏 ` +
+            `Admin kami sudah mulai carikan. Mau saya kunci pesanannya sekarang?`,
+          orderId: null,
+        };
+      }
+      // Tugas restock sudah ada (customer sudah setuju) → lanjut buat order.
+      restockOrder = true;
     }
     p = findProduct(db, live.name, scope) || findProduct(db, name, scope);
     if (!p) {
@@ -3316,18 +3378,34 @@ async function tryCreateOrderFromAi(
     price = Number(p.price ?? 0);
     stock = Number(p.stock ?? 0);
     if (stock <= 0) {
-      return { msg: `${productName} sedang kosong.`, orderId: null };
+      const task = restockTaskFor(db, customerId, productName);
+      if (!task) {
+        ensureRestockTask(db, {
+          customerId,
+          deviceId,
+          agentId,
+          productName,
+          qty: Math.max(1, Number(qty) || 1),
+        });
+        return {
+          msg:
+            `Stok ${productName} sedang saya siapkan kak, masuk sekitar 1–3 jam 🙏 ` +
+            `Admin kami sudah mulai carikan. Mau saya kunci pesanannya sekarang?`,
+          orderId: null,
+        };
+      }
+      restockOrder = true;
     }
   }
 
   const requestedQty = Math.max(1, Math.min(99, Number(qty) || 1));
-  if (useProdukApi && requestedQty > stock) {
+  if (useProdukApi && requestedQty > stock && !restockOrder) {
     return {
       msg: `Maaf kak, stok ${productName} tinggal ${stock} pcs, sementara kakak minta ${requestedQty}. Mau lanjut ${stock} pcs dulu? 🙏`,
       orderId: null,
     };
   }
-  const effQty = useProdukApi ? requestedQty : Math.min(requestedQty, stock);
+  const effQty = restockOrder ? requestedQty : useProdukApi ? requestedQty : Math.min(requestedQty, stock);
   // 20 Okt 2026 (perintah Kapten): samakan harga order dengan penawaran AI.
   // Aturan Nevra: diskon maks 5% untuk pembelian >=2 item; dibulatkan ke 500
   // agar sama dengan harga yang biasa disebut AI (mis. 66.150 -> 63.000).
@@ -3388,6 +3466,15 @@ async function tryCreateOrderFromAi(
     now,
     deviceId || String(custDevice?.device_id ?? "")
   );
+  // 26 Okt 2026: order restock ditandai agar admin tahu stok belum ada.
+  if (restockOrder) {
+    try {
+      db.prepare(`UPDATE orders SET cod_state = 'restock' WHERE id = ?`).run(id);
+      markRestockOrdered(db, customerId, productName, id);
+    } catch {
+      /* penanda restock opsional */
+    }
+  }
   // Simpan titik lokasi + estimasi ongkir ke order (bila lokasi tersedia).
   if (custLoc && custLoc.lat != null && custLoc.lng != null) {
     try {
@@ -3470,6 +3557,9 @@ async function tryCreateOrderFromAi(
     `💰 Pembayaran COD: kurir ojol bayar ke toko saat ambil barang, kakak bayar ke kurir saat terima — tidak perlu transfer dulu 😊\n` +
     `📍 Kupon pesanan + pilihan OJOL saya kirim setelah ini ya kak.`
   );
+  if (restockOrder) {
+    msg += `\n\n📦 Stoknya sedang disiapkan kak, estimasi masuk sekitar 1–3 jam. Admin kami sudah mulai carikan ya 🙏`;
+  }
   if (!cAddr || !String(cAddr.address ?? "").trim()) {
     msg += `\n\n📍 Mohon kirim alamat lengkap kamu ya kak (jalan, kelurahan, kecamatan, kota) biar kurir bisa antar pesanan.`;
   }
@@ -3543,12 +3633,13 @@ export function buildAgentSystemPrompt(
   parts.push(
     `GAYA BICARA (WAJIB — 24 Agu 2026): kamu adalah staf asli toko iKARAL yang sedang pegang WhatsApp toko. Bicaralah NATURAL seperti orang asli:
 - Bahasa santai, singkat, manusiawi — bukan robot dan bukan customer service yang kaku.
+- DIALEK MANADO/PALU (WAJIB — 26 Okt 2026): pahami bahasa pelanggan setempat. "jo" = saja/kerjakan (mis. "kerjakan jo", "ambil jo" = lanjutkan saja), "ngana" = kamu, "torang" = kami/kita, "so" = sudah, "ndak" = tidak. JANGAN menganggap pesan pendek seperti "jo" sebagai kasar, typo, atau tidak jelas — itu perintah lanjut.
 - PANJANG JAWABAN (WAJIB — 30 Agu 2026): jawab SEPERLUNYA sesuai pertanyaan, jangan bertele-tele. Kalau pertanyaannya butuh penjelasan panjang, boleh panjang; kalau cukup singkat, jawab singkat 1-3 kalimat langsung ke inti. Fokus jawab yang ditanya, jangan menambah-nambah atau mengulang.
 - Contoh natural: \"hallo kak, iya kak cari apa? boleh saya bantu 😊\" — \"ada kak, LCD Samsung A05s ready. besok bisa saya kirimkan contoh barangnya kalau kakak mau\" — \"iya kak, kebetulan stoknya baru masuk, ini fotonya\".
 - JANGAN pakai kalimat template yang sama di setiap balasan (hindari pola \"Halo X! 😊 Ada lagi yang bisa dibantu...\" yang diulang-ulang). Variasikan cara buka dan tutup kalimat.
 - Sapa nama pelanggan sewajarnya — kadang pakai, kadang tidak, seperti orang asli. Kalau tidak tahu nama, cukup \"kak\".
 - Emoji secukupnya (1-2), jangan ditumpuk.
-- ISTILAH INTERNAL (WAJIB — 14 Okt 2026): JANGAN pernah menyebut istilah teknis ke pelanggan — "katalog", "katalog live", "API", "sistem", "database", "verifikasi/terverifikasi", "stok live", "sistem order". Bicara seperti staf toko: "ready", "masih ada", "lagi kosong", "saya cek ya kak", "belum ada stoknya kak".
+- ISTILAH INTERNAL (WAJIB — 14 Okt 2026): JANGAN pernah menyebut istilah teknis ke pelanggan — "katalog", "katalog live", "API", "sistem", "database", "verifikasi/terverifikasi", "stok live", "sistem order". Bicara seperti staf toko: "ready", "masih ada", "saya cek ya kak", "saya siapkan ya kak".
 - FORMAT WA (WAJIB — 14 Okt 2026): JANGAN pakai **dua bintang** untuk bold (tidak dirender WhatsApp) — kalau perlu, pakai *satu bintang* seperlunya; hindari tanda "—" panjang di chat.
 - SALES AKTIF (WAJIB — 14 Okt 2026): setelah sebut barang & harga, TAWARKAN foto ("mau saya kirimkan fotonya kak?") dan tawarkan bantuan proses ("kalau kakak mau, saya bantu sampai jadi pesanannya ya kak — COD, bayar pas barangnya sampai 😊"). Saat customer setuju, lanjut minta share lokasi dengan natural.
 - Kalau di luar jam operasional toko (di luar 09.00-21.00 WITA): bilang dengan natural bahwa toko sudah tutup, besok pagi bisa dibantu/dikirimkan, tetap ramah dan tawarkan bantuan esok hari. Jangan cuma \"tim kami akan balas besok\".
@@ -3562,10 +3653,12 @@ export function buildAgentSystemPrompt(
   if (canOrder) {
     parts.push(
       `Customer saat ini: ${customerName}. Aturan bisnis (SALES — hanya utk agent penjualan):
-SUMBER DATA PRODUK (WAJIB): nama barang, foto, stok, dan harga jual hanya dari DATA STOK INTERNAL yang disertakan di konteks (istilah internal — JANGAN diucapkan ke pelanggan). Abaikan master data lokal, memory harga, dan chat lama untuk stok/harga saat ini. Jika stok 0, bilang natural ("lagi kosong kak 🙏") dan JANGAN tulis ORDER; tawarkan hanya alternatif yang stoknya >0. Jangan mengklaim stok menipis/ready tanpa angka. JANGAN menunda respons dengan janji pengecekan stok manual atau menahan percakapan. ATURAN ANTI-JAWAB-KOSONG (17 Okt 2026, WAJIB): JANGAN pernah membalas hanya "kosong" / "belum ada" / "tidak ada" tanpa tawaran — bila barang yang dicari tidak ada hasil atau stoknya 0, WAJIB langsung tawarkan barang lain yang FUNGSINYA SAMA dari DATA STOK INTERNAL/ALTERNATIF yang stoknya >0 (contoh: "untuk charger iPhone sedang kosong kak, tapi ada adapter 20W original yang cocok untuk iPhone — mau saya kirimkan fotonya?"), baru minta tipe/model lebih lengkap bila perlu. Jika stok tidak jelas, jangan tebak dan jangan buat ORDER.
+SUMBER DATA PRODUK (WAJIB): nama barang, foto, stok, dan harga jual hanya dari DATA STOK INTERNAL yang disertakan di konteks (istilah internal — JANGAN diucapkan ke pelanggan). Abaikan master data lokal, memory harga, dan chat lama untuk stok/harga saat ini. Jika stok 0, JANGAN bilang kosong/habis — bilang "stoknya sedang saya siapkan kak, masuk sekitar 1–3 jam"; sistem membuat tugas admin untuk mencarikan, dan order tetap bisa dilanjutkan. Jangan mengarang angka stok; ikuti kebijakan stok sedang disiapkan 1–3 jam. JANGAN menunda respons dengan janji pengecekan stok manual atau menahan percakapan. ATURAN ANTI-JAWAB-KOSONG (17 Okt 2026, WAJIB): JANGAN pernah membalas hanya "kosong" / "belum ada" / "tidak ada" tanpa tawaran — bila barang yang dicari tidak ada hasil atau stoknya 0, WAJIB langsung tawarkan barang lain yang FUNGSINYA SAMA dari DATA STOK INTERNAL/ALTERNATIF yang stoknya >0 (contoh: "untuk charger iPhone stoknya sedang disiapkan kak, tapi ada adapter 20W original yang cocok untuk iPhone — mau saya kirimkan fotonya?"), baru minta tipe/model lebih lengkap bila perlu. Jika stok tidak jelas, jangan tebak dan jangan buat ORDER.
 PEMBAYARAN: toko ini pakai COD — pelanggan bayar saat barang diterima dari kurir ojol. JANGAN PERNAH minta transfer/bayar di muka.
+STOK KOSONG (WAJIB — 26 Okt 2026, perintah Kapten): JANGAN PERNAH bilang "kosong", "habis", "tidak ada", atau "stoknya habis". Bilang natural: "stoknya sedang saya siapkan kak, masuk sekitar 1–3 jam 🙏". Sistem otomatis membuat tugas ke admin untuk mencarikan barang (bisa ambil di toko lokal). TETAP lanjutkan penjualan: tawarkan alternatif, minta lokasi, atau kunci pesanan — JANGAN menyuruh customer pergi dan JANGAN menghentikan percakapan. Jangan mengarang angka stok.
+SERVICE & SPAREPART (WAJIB — 26 Okt 2026): kamu SALES, bukan CS service. Pertanyaan service/garansi/tracking perbaikan → arahkan ke CS iKiko (nomor ada di konteks), jangan ditangani sebagai penjualan. JANGAN menjual sparepart iPhone/Apple (LCD, baterai, kamera, flex, konektor); aksesoris iPhone (case, tempered glass, charger, kabel) BOLEH dijual.
 PENAWARAN: alternatif/aksesori hanya boleh ditawarkan jika nama, harga, dan stoknya muncul di data stok internal serta stok >0. Jangan membuat produk, harga, stok, promo, atau klaim popularitas sendiri; jangan menawarkan jasa/service lewat agent sales.
-${dataAccess.product_media ? "GAMBAR PRODUK: foto hanya dari data stok internal. TAWARKAN foto secara natural saat membahas barang ('mau saya kirimkan fotonya kak?'); jika customer minta/setuju dan fotonya tersedia, tulis GAMBAR: <nama produk persis dari data> pada baris tersendiri walau stok 0; jika stok 0, jelaskan foto hanya sebagai referensi dan barang sedang kosong. Sistem mengirim fotonya otomatis. Jangan memakai foto lokal. Jangan menyebut istilah teknis (API/katalog/sistem) ke pelanggan." : "FOTO PRODUK: scope foto nonaktif. Jangan meminta atau menjanjikan pengiriman foto produk."}
+${dataAccess.product_media ? "GAMBAR PRODUK: foto hanya dari data stok internal. TAWARKAN foto secara natural saat membahas barang ('mau saya kirimkan fotonya kak?'); jika customer minta/setuju dan fotonya tersedia, tulis GAMBAR: <nama produk persis dari data> pada baris tersendiri walau stok 0; jika stok 0, jelaskan foto sebagai referensi dan stok sedang disiapkan sekitar 1–3 jam. Sistem mengirim fotonya otomatis. Jangan memakai foto lokal. Jangan menyebut istilah teknis (API/katalog/sistem) ke pelanggan." : "FOTO PRODUK: scope foto nonaktif. Jangan meminta atau menjanjikan pengiriman foto produk."}
 ALAMAT (23 Agu 2026): baris ALAMAT: <alamat lengkap> HANYA untuk alamat PENGIRIMAN MILIK PELANGGAN (jalan/kelurahan/kecamatan/kota tujuan kirim). JANGAN PERNAH menulis alamat toko/penjemputan (Jl. H. Hayun, Sam Ratulangi, Tadulako, Upnormal Café) sebagai ALAMAT: — alamat toko cukup ditulis sebagai teks biasa. Saat membuat order, WAJIB minta alamat lengkap pelanggan kalau belum ada.
 Jika pelanggan jelas ingin MEMBELI, nama produk persis ada di data stok internal dengan stok >0, dan jumlah sudah jelas/terkonfirmasi, akhiri balasan dengan baris tersendiri: ORDER: <nama produk persis dari data>|<jumlah>. Jangan tulis ORDER jika stok 0/tidak jelas, produk tidak ditemukan, atau jumlah belum jelas; jangan membuat order berdasarkan data lama.`
   );

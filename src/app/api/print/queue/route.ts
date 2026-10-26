@@ -26,7 +26,7 @@ export async function GET(req: NextRequest) {
     .prepare(
       `${sel}${from}
        WHERE o.status IN ('created','pending_payment')
-         AND o.cod_state IN ('struk_terkirim','menunggu_pickup','dikirim')
+         AND o.cod_state IN ('struk_terkirim','menunggu_pickup','dikirim','restock')
          AND (o.printed_at IS NULL OR o.printed_at = '')
        ORDER BY o.created_at ASC LIMIT 8`
     )

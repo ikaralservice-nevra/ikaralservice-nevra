@@ -295,7 +295,7 @@ export async function buildProdukPriceContext(body: string, recentBodies: string
   const altBlock = alternatives.length
     ? `\nALTERNATIF FUNGSI SAMA YANG READY (stok > 0):\n` +
       alternatives.map((it) => `- ${it.name} — ${it.formattedPrice} — stok ${it.stock} pcs (ready)${it.imageUrl ? " — foto siap dikirim" : " — tanpa foto"}`).join("\n") +
-      `\nWAJIB: bila barang yang dicari kosong/tidak ketemu, JANGAN pernah balas hanya "kosong" — tawarkan dulu alternatif di atas yang fungsinya sama (bilang natural, tanpa kata "katalog"/"sistem"), baru minta tipe/model lebih lengkap bila perlu.`
+      `\nWAJIB: bila barang yang dicari tidak ready/tidak ketemu, JANGAN pernah balas hanya "kosong" — tawarkan dulu alternatif di atas yang fungsinya sama (bilang natural, tanpa kata "katalog"/"sistem"), baru minta tipe/model lebih lengkap bila perlu.`
     : "";
 
   if (!list.length) {
@@ -310,12 +310,12 @@ export async function buildProdukPriceContext(body: string, recentBodies: string
       ? "stok tidak terbaca — jangan nyatakan ready"
       : it.stock > 0
         ? `stok ${it.stock} pcs (ready)`
-        : "stok 0 (kosong)";
+        : "stok sedang disiapkan 1–3 jam (JANGAN bilang kosong; order tetap bisa dilanjutkan)";
     return `- ${it.name} — ${it.formattedPrice} — ${stockText}${it.imageUrl ? " — foto siap dikirim (tawarkan ke customer bila relevan)" : " — tanpa foto"}${it.description ? ` | ${it.description.slice(0, 120).replace(/\s+/g, " ")}` : ""}`;
   });
   return (
     `DATA STOK INTERNAL (satu-satunya sumber nama, foto, stok, dan harga jual — istilah ini JANGAN diucapkan ke pelanggan). ` +
-    `Gunakan hanya nilai berikut. Stok 0 = jangan sebut ready, jangan buat ORDER; tawarkan hanya alternatif yang stoknya >0 (bilang natural: "lagi kosong kak"). ` +
+    `Gunakan hanya nilai berikut. Stok 0 = JANGAN bilang kosong/habis; bilang natural "stoknya sedang saya siapkan kak, masuk sekitar 1–3 jam" dan order tetap bisa dilanjutkan lewat alur restock. ` +
     (hasReady ? "" : "Tidak ada hasil yang ready di daftar ini — WAJIB tawarkan ALTERNATIF di bawah. ") +
     `JANGAN menunda respons dengan janji pengecekan manual; jawab singkat dengan bahasa toko santai:\n` +
     lines.join("\n") +

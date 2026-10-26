@@ -42,6 +42,7 @@ export type MonitorEventType =
   | "ai_no_response"
   | "cod_location"
   | "order_pending_location"
+  | "restock_needed"
   | "daily_recap"
   | "form_komplain"
   | "form_komplain_diterima"

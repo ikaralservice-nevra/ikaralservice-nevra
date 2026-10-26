@@ -464,6 +464,24 @@ export function ensureSchema() {
       UNIQUE(customer_id, category)
     );
   `);
+  // 26 Okt 2026 (perintah Kapten): tugas restock ke manusia — agent sales tidak
+  // boleh bilang "kosong"; barang dicarikan admin/toko lokal 1–3 jam.
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS restock_tasks (
+      id TEXT PRIMARY KEY,
+      customer_id TEXT NOT NULL,
+      device_id TEXT NOT NULL DEFAULT '',
+      agent_id TEXT NOT NULL DEFAULT '',
+      product_name TEXT NOT NULL,
+      qty INTEGER NOT NULL DEFAULT 1,
+      status TEXT NOT NULL DEFAULT 'open',
+      order_id TEXT NOT NULL DEFAULT '',
+      note TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_restock_customer_product ON restock_tasks(customer_id, product_name, status);
+  `);
 
   // 23 Agu 2026: F2 CRM LENGKAP — alamat pengiriman pelanggan, skor lead,
   // catatan internal.
