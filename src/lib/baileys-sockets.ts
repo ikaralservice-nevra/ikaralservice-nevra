@@ -34,7 +34,7 @@ import {
   PRICE_FOLLOWUP_STAGE1_TEXT,
   STAGE3_LATEST_HOUR_WITA,
 } from "./price-followup";
-import { checkServiceArea, nearestStore, distanceLabel, resolveStoreForCustomer, storeForDevice } from "./nevra-cod/geo";
+import { checkServiceArea, nearestStore, distanceLabel, resolveStoreForCustomer, storeForDevice, closedBranchesPromptBlock } from "./nevra-cod/geo";
 import { estimateOngkir } from "./nevra-cod/ongkir";
 import { buildOjolMessage } from "./nevra-cod/ojol";
 import {
@@ -2185,14 +2185,19 @@ async function maybeAutoReply(
 
     // 08 Sep 2026: alamat penjemputan ojol mengikuti cabang line WA (device.store) —
     // sebelumnya selalu Palu. Perintah Kapten.
+    // 27 Okt 2026 (perintah Kapten): identitas toko per nomor WA diperkuat —
+    // agent WAJIB tahu line ini = toko mana + GPS-nya; cabang lain = renov.
     const devStore = String(device?.store ?? "").trim();
     if (devStore) {
       const storeAddr = devStore.toLowerCase().includes("manado")
         ? "Jl. Sam Ratulangi No.245, Kembuan, Tondano Timur, Minahasa (Manado/Tondano)"
         : "Jl. H. Hayun, Besusu Barat, Palu Timur, Sulteng (sebelah Upnormal Café) — Palu";
       const lineStore = storeForDevice(devStore);
-      const mapsLine = lineStore?.mapsUrl ? ` Link lokasi toko (kirim bila customer minta arah/lokasi): ${lineStore.mapsUrl}.` : "";
-      extraContext += `\n\nLINE WA INI = TOKO ${devStore}. Untuk panduan pengiriman ojol/COD, pakai alamat penjemputan: ${storeAddr}.${mapsLine}`;
+      const mapsLine = lineStore?.mapsUrl ? ` Link GPS toko ini (kirim bila customer minta alamat/arah/lokasi): ${lineStore.mapsUrl}.` : "";
+      extraContext +=
+        `\n\nLINE WA INI = TOKO ${devStore}. Nomor WA ini = identitas toko tersebut — jawaban soal alamat/lokasi WAJIB toko ini, bukan toko lain.` +
+        ` Alamat toko line ini: ${storeAddr}.${mapsLine}` +
+        `\n\n${closedBranchesPromptBlock()}`;
     }
 
     // 30 Agu 2026: TRIGGER ORDER (SERLOK / KONFIRMASI ORDER / ORDER JADI) —

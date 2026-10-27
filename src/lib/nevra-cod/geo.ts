@@ -79,20 +79,68 @@ export interface StoreInfo {
   mapsUrl: string;
 }
 
+/** Cabang tutup (renov/cari tempat baru) — 27 Okt 2026, perintah Kapten.
+ *  HANYA untuk referensi jawaban agent (alamat/GPS saat customer tanya).
+ *  JANGAN masukkan ke STORES — logika ongkir/pickup hanya boleh memakai toko aktif. */
+export interface ClosedBranch {
+  id: string;
+  name: string;
+  point: GeoPoint;
+  mapsUrl: string;
+}
+
+export const CLOSED_BRANCHES: ClosedBranch[] = [
+  {
+    id: "manado-mega-mas",
+    name: "Apple Service Manado (profesional service)",
+    point: { lat: 1.4860936, lng: 124.8355426 },
+    mapsUrl: "https://maps.app.goo.gl/iZKRzRoCP4zGrVm17",
+  },
+  {
+    id: "manado-ikaral",
+    name: "iKaral Apple Profesional Service",
+    point: { lat: 1.4858406, lng: 124.8358431 },
+    mapsUrl: "https://maps.app.goo.gl/ZyQRxM3h9MkDCsyT7",
+  },
+  {
+    id: "palu-ipy-tech",
+    name: "Ikaral Ipy Tech iPhone Professional Service",
+    point: { lat: -0.8928649, lng: 119.8770082 },
+    mapsUrl: "https://maps.app.goo.gl/FERrxDZb9D8ZH9Vb9",
+  },
+  {
+    id: "palu-apple-android",
+    name: "Ikaral Apple Android Palu",
+    point: { lat: -0.9251599, lng: 119.8802436 },
+    mapsUrl: "https://maps.app.goo.gl/fbkki4Kw3jmGyrh78",
+  },
+];
+
+/** Ringkasan cabang tutup untuk inject ke prompt agent. */
+export function closedBranchesPromptBlock(): string {
+  const lines = CLOSED_BRANCHES.map((b) => `- ${b.name}: ${b.mapsUrl}`).join("\n");
+  return (
+    `CABANG LAIN SEDANG TUTUP (renov/mencari tempat baru — 27 Okt 2026):\n${lines}\n` +
+    `Jika customer menanyakan/meminta lokasi cabang lain, KIRIM link GPS cabang yang dimaksud lalu katakan ` +
+    `singkat & natural bahwa cabang itu sedang renov/mencari tempat baru, dan layanan sementara bisa di toko ` +
+    `line WA ini. Jangan mengarang alasan lain.`
+  );
+}
+
 export const STORES: StoreInfo[] = [
   {
     id: "palu",
     name: "iKaral Apple Service Palu",
     address: "Jl. H. Hayun, Besusu Bar., Kec. Palu Tim., Kota Palu, Sulawesi Tengah 94231",
     point: { lat: -0.8920965, lng: 119.8677103 },
-    mapsUrl: "https://maps.app.goo.gl/FXbFDnYbWLgbCZEk7",
+    mapsUrl: "https://maps.app.goo.gl/kboVhRGLALJUxpWX7",
   },
   {
     id: "tondano",
     name: "Apple Service Tondano",
     address: "JL. Sam Ratulangi Lingkar I, Wawalintouan, Ranowangko, Tondano Timur, Minahasa, Sulawesi Utara",
     point: { lat: 1.3026838, lng: 124.9113918 },
-    mapsUrl: "https://maps.app.goo.gl/uBUTDo1KwjmWy17q8",
+    mapsUrl: "https://maps.app.goo.gl/zR7yaukq5kjCJFz18",
   },
 ];
 
