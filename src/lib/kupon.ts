@@ -202,6 +202,11 @@ export function buildKuponSvg(input: KuponInput): string {
     sy += lines.length * 34 + 12;
   }
 
+  // ── Catatan kecil bawah (perintah Kapten 28 Okt 2026) ──
+  parts.push(
+    `<text x="${LX}" y="${H - PAD - 56}" font-size="20" font-style="italic" fill="${MUTED}">Harga dapat berubah, tanpa ada pemberitahuan.</text>`
+  );
+
   // ── Footer kecil ──
   parts.push(
     `<text x="${LX}" y="${H - PAD - 26}" font-size="25" fill="${MUTED}">${store} · ${storeLine} · WA ${phone}</text>`
@@ -211,9 +216,12 @@ export function buildKuponSvg(input: KuponInput): string {
   return parts.join("");
 }
 
-/** Render kupon → PNG (siap dikirim WA / tampil di laman order). */
+/** Render kupon → PNG (siap dikirim WA / tampil di laman order).
+ *  28 Okt 2026 (perintah Kapten): PNG dikompresi agar ringan dikirim. */
 export async function buildKuponPng(input: KuponInput): Promise<Buffer> {
   const svg = buildKuponSvg(input);
   const sharp = (await import("sharp")).default;
-  return sharp(Buffer.from(svg)).png().toBuffer();
+  return sharp(Buffer.from(svg))
+    .png({ compressionLevel: 9, adaptiveFiltering: true, palette: true, quality: 95, effort: 7 })
+    .toBuffer();
 }

@@ -203,15 +203,20 @@ export function buildServiceKuponSvg(input: ServiceKuponInput): string {
     "Semua angka ESTIMASI adalah perkiraan — fix setelah dicek teknisi.",
     "Kupon booking bukan nota pembayaran; biaya final mengikuti hasil cek.",
   ];
-  let sy = skY + 36;
+  let sy = skY + 32;
   for (const s of sk) {
-    parts.push(`<text x="${LX}" y="${sy}" font-size="22" fill="${ORANGE}">◆</text>`);
-    parts.push(`<text x="${LX + 36}" y="${sy}" font-size="22" fill="#4a4a4a">${esc(s)}</text>`);
-    sy += 28;
+    parts.push(`<text x="${LX}" y="${sy}" font-size="21" fill="${ORANGE}">◆</text>`);
+    parts.push(`<text x="${LX + 36}" y="${sy}" font-size="21" fill="#4a4a4a">${esc(s)}</text>`);
+    sy += 24;
   }
 
+  // Catatan kecil bawah (perintah Kapten 28 Okt 2026).
+  parts.push(
+    `<text x="${LX}" y="${H - PAD - 62}" font-size="19" font-style="italic" fill="${MUTED}">Harga dapat berubah, tanpa ada pemberitahuan.</text>`
+  );
+
   // Footer: nama toko + pill iKiko AI.
-  parts.push(`<text x="${LX}" y="${H - PAD - 34}" font-size="24" fill="${MUTED}">${store} · ${storeLine}</text>`);
+  parts.push(`<text x="${LX}" y="${H - PAD - 28}" font-size="22" fill="${MUTED}">${store} · ${storeLine}</text>`);
   parts.push(`<rect x="${W - PAD - 240}" y="${H - PAD - 74}" width="204" height="56" rx="28" fill="${ORANGE}"/>`);
   parts.push(`<text x="${W - PAD - 138}" y="${H - PAD - 36}" font-size="30" font-weight="bold" fill="#ffffff" text-anchor="middle">iKiko AI</text>`);
 
@@ -219,9 +224,12 @@ export function buildServiceKuponSvg(input: ServiceKuponInput): string {
   return parts.join("");
 }
 
-/** Render kupon service → PNG (dikirim ke WA pelanggan / tampil di laman booking). */
+/** Render kupon service → PNG (dikirim ke WA pelanggan / tampil di laman booking).
+ *  28 Okt 2026 (perintah Kapten): PNG dikompresi agar ringan dikirim. */
 export async function buildServiceKuponPng(input: ServiceKuponInput): Promise<Buffer> {
   const svg = buildServiceKuponSvg(input);
   const sharp = (await import("sharp")).default;
-  return sharp(Buffer.from(svg)).png().toBuffer();
+  return sharp(Buffer.from(svg))
+    .png({ compressionLevel: 9, adaptiveFiltering: true, palette: true, quality: 95, effort: 7 })
+    .toBuffer();
 }
