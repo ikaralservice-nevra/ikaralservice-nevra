@@ -25,6 +25,13 @@ import { monitorEvent } from "./monitor";
 import { emitRiskEvents, scanRiskSignals } from "./detect-risk";
 import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
+import {
+  IKPOS_AGENT_ID,
+  fetchKomplainContext,
+  complaintKnowledgeSummary,
+  recordComplaint,
+  extractPhone as extractWaPhone,
+} from "./ikpos-komplain";
 import { buildProdukPriceContext, resolveProdukForOrder, searchProdukCatalog, fetchProdukImageBase64, searchProdukAlternatives } from "./produk-pricelist";
 import {
   replyCarriesPrice,
@@ -1804,6 +1811,19 @@ async function maybeAutoReply(
                   { customerId, convoId, deviceId }
                 );
               } catch { /* notif opsional */ }
+              // 28 Okt 2026: catat juga ke laman komplain (service_complaints) —
+              // data awet walau perangkat terputus + bahan belajar agent ikpos.
+              try {
+                recordComplaint(db, {
+                  customerId,
+                  customerName,
+                  phone: extractWaPhone(body),
+                  agentId: String(agent.id ?? ""),
+                  agentName: String(agent.name ?? "AI"),
+                  kind: "form komplain diterima",
+                  complaint: body.slice(0, 300),
+                });
+              } catch { /* pencatatan opsional */ }
             }
           }
           return;
@@ -2316,6 +2336,18 @@ async function maybeAutoReply(
         if (st) extraContext += "\n\n" + st;
       } catch { /* status service opsional */ }
     }
+    // 28 Okt 2026 (perintah Kapten): AGENT IKPOS (khusus komplain) — data
+    // transaksi service dari POS Kapten (pos.ikaral.id) via API key system
+    // (nota → cocokkan; tanpa nota → cari by nomor WA) + memory belajar dari
+    // semua komplain yang pernah masuk.
+    if (String(agent.id ?? "") === IKPOS_AGENT_ID) {
+      try {
+        const komplainCtx = await fetchKomplainContext(body);
+        if (komplainCtx) extraContext += "\n\n" + komplainCtx;
+        const learnCtx = complaintKnowledgeSummary(db);
+        if (learnCtx) extraContext += "\n\n" + learnCtx;
+      } catch { /* lookup komplain opsional */ }
+    }
     // 08 Sep 2026: iKiko (CS) — "cari sumber di luar" via SearXNG utk edukasi penyebab
     // kerusakan (aktif bila settings.knowledge_search_enabled & pertanyaan edukasi).
     if (!agentAllowsAction(agent, "create_order")) {
@@ -2519,7 +2551,47 @@ async function maybeAutoReply(
     }
     const rawText = reply ? String(reply).trim() : "";
     if (stopIkikoTyping) stopIkikoTyping();
-    let { cleanText, orderDirective, addressDirective, imageDirectives, negoDirective, alurDirective } = extractOrderDirective(rawText);
+    let { cleanText, orderDirective, addressDirective, imageDirectives, negoDirective, alurDirective, formKomplainDirective } = extractOrderDirective(rawText);
+    // 28 Okt 2026 (perintah Kapten): AGENT IKPOS — setelah wawancara + data
+    // transaksi terverifikasi, AI menulis baris FORM KOMPLAIN → sistem mengirim
+    // PDF formulir, alert Telegram (form_komplain) & mencatat ke laman komplain
+    // (data tetap ada walau perangkat terputus).
+    if (formKomplainDirective && String(agent.id ?? "") === IKPOS_AGENT_ID) {
+      try {
+        let kTags: string[] = [];
+        try {
+          kTags = JSON.parse(String(convo?.tags ?? "[]")) as string[];
+        } catch {
+          kTags = [];
+        }
+        if (!kTags.includes("form_komplain")) {
+          const sentFormIkpos = await sendComplaintForm(
+            db, deviceId, fromJid, convoId, String(agent.name ?? "ikpos"), String(agent.id ?? "")
+          );
+          if (sentFormIkpos) {
+            const newTags = Array.from(new Set([...kTags, "form_komplain"]));
+            db.prepare(`UPDATE conversations SET tags = ? WHERE id = ?`).run(JSON.stringify(newTags), convoId);
+            recordComplaint(db, {
+              customerId,
+              customerName,
+              phone: extractWaPhone(body),
+              agentId: String(agent.id ?? ""),
+              agentName: String(agent.name ?? "ikpos"),
+              kind: "komplain",
+              complaint: body.slice(0, 300),
+            });
+            try {
+              monitorEvent(
+                "form_komplain",
+                `📋 Form komplain DIKIRIM (ikpos): ${customerName}`,
+                "Agent ikpos mengirim formulir komplain — tunggu pelanggan mengisi & mengembalikan.",
+                { customerId, convoId, deviceId }
+              );
+            } catch { /* notif opsional */ }
+          }
+        }
+      } catch { /* form ikpos opsional */ }
+    }
     // 28 Okt 2026 (perintah Kapten): direktif BOOKING: MULAI + ESTIMASI (iKiko).
     // AI hanya MENYATAKAN niat; sistem yang membuat draft booking & kupon.
     let bookingStart = false;
@@ -3422,6 +3494,7 @@ function extractOrderDirective(text: string): {
   imageDirectives: string[];
   negoDirective: { name: string; price: number } | null;
   alurDirective: boolean;
+  formKomplainDirective: boolean;
 } {
   const m = text.match(/ORDER\s*:\s*([^|\n]+)\s*\|\s*(\d+)/i);
   const am = text.match(/ALAMAT\s*:\s*(.+)/i);
@@ -3429,6 +3502,9 @@ function extractOrderDirective(text: string): {
   const imgs = [...text.matchAll(/^GAMBAR\s*:\s*(.+)$/gim)].map((x) => x[1].trim()).filter(Boolean);
   // 26 Okt 2026: kirim gambar alur COD hanya saat customer bingung.
   const alur = /^\s*ALUR\s*:\s*COD\s*$/im.test(text);
+  // 28 Okt 2026 (perintah Kapten): direktif FORM KOMPLAIN (agent ikpos) —
+  // AI menyatakan "data sudah terverifikasi, kirim formulir"; sistem yang kirim PDF.
+  const formKomplain = /^\s*FORM\s+KOMPLAIN\s*$/im.test(text);
   let clean = text;
   if (m) clean = clean.replace(m[0], "");
   if (am) clean = clean.replace(am[0], "");
@@ -3436,6 +3512,7 @@ function extractOrderDirective(text: string): {
   for (const imgLine of imgs) {
     clean = clean.replace(new RegExp(`^GAMBAR\\s*:\\s*${imgLine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "gim"), "");
   }
+  clean = clean.replace(/^\s*FORM\s+KOMPLAIN\s*$/gim, "");
   // 20 Okt 2026 (perintah Kapten): buang SEMUA sisa baris direktif internal —
   // termasuk format tidak valid seperti "NEGO: nama" tanpa harga — supaya
   // tidak pernah bocor/terkirim ke pelanggan.
@@ -3451,6 +3528,7 @@ function extractOrderDirective(text: string): {
       ? { name: nm[1].trim(), price: Number(String(nm[2]).replace(/[.,]/g, "")) || 0 }
       : null,
     alurDirective: alur,
+    formKomplainDirective: formKomplain,
   };
 }
 
