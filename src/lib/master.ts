@@ -701,12 +701,16 @@ export async function autoNameGallery(input: {
         const primary =
           rowsForBranch(match.group, defaultBranch()) ?? match.group.rows[0]!;
         const confident = match.score >= 0.9 || match.exactCode;
+        // 28 Okt 2026 (audit): nama file galeri ikut diganti — utamakan nama master.
+        const extMatch = String(row.name ?? "").match(/\.[A-Za-z0-9]{2,5}$/);
+        const extSuffix = extMatch ? extMatch[0] : ".webp";
         db.prepare(
-          `UPDATE gallery SET ai_name = ?, ai_brand = ?, ai_category = ?, ai_key_text = ?,
+          `UPDATE gallery SET name = ?, ai_name = ?, ai_brand = ?, ai_category = ?, ai_key_text = ?,
              ai_confidence = ?, ai_raw = ?, ai_model = ?, ai_processed_at = ?, ai_source = 'master',
              review_status = ?, master_item_id = ?, master_score = ?, master_branch = ?
            WHERE id = ?`
         ).run(
+          `${match.group.name}${extSuffix}`,
           match.group.name,
           vision.brand || "",
           primary.kategori || vision.category || "",
@@ -750,12 +754,15 @@ export async function autoNameGallery(input: {
         webError = e instanceof Error ? e.message : "web gagal";
       }
       const finalName = web?.name || vision.title || "Produk tanpa nama";
+      const extMatch2 = String(row.name ?? "").match(/\.[A-Za-z0-9]{2,5}$/);
+      const extSuffix2 = extMatch2 ? extMatch2[0] : ".webp";
       db.prepare(
-        `UPDATE gallery SET ai_name = ?, ai_brand = ?, ai_category = ?, ai_key_text = ?,
+        `UPDATE gallery SET name = ?, ai_name = ?, ai_brand = ?, ai_category = ?, ai_key_text = ?,
            ai_confidence = ?, ai_raw = ?, ai_model = ?, ai_processed_at = ?, ai_source = ?,
            review_status = 'pending'
          WHERE id = ?`
       ).run(
+        `${finalName}${extSuffix2}`,
         finalName,
         web?.brand || vision.brand || "",
         web?.category || vision.category || "",

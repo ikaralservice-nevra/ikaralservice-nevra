@@ -8,7 +8,7 @@ import { autoNameGallery } from "./master";
  * Foto yang sudah diproses TIDAK diproses ulang (ai_processed_at/ai_source).
  * Web search TIDAK pernah auto-publish (wajib review manual).
  *
- * Jalan di dalam service marketing-ikaral (interval 60 detik, max 3 foto/tick).
+ * Jalan di dalam service marketing-ikaral (interval 30 detik, max 8 foto/tick).
  * Matikan sementara dengan env GALLERY_WORKER=off.
  */
 
@@ -28,7 +28,7 @@ export function startGalleryWorker() {
     if (running) return; // jangan tumpuk bila tick sebelumnya masih jalan
     running = true;
     try {
-      const res = await autoNameGallery({ limit: 3, publish: true });
+      const res = await autoNameGallery({ limit: 8, publish: true });
       if (res.processed > 0) {
         console.log(
           `[gallery-worker] diproses ${res.processed} foto, publish ${res.published}: ` +
@@ -42,7 +42,7 @@ export function startGalleryWorker() {
     }
   };
 
-  setTimeout(tick, 20_000); // mulai 20 detik setelah service hidup
-  setInterval(tick, 60_000);
-  console.log("[gallery-worker] aktif — polling foto baru tiap 60 detik (max 3/tick)");
+  setTimeout(tick, 15_000); // mulai 15 detik setelah service hidup
+  setInterval(tick, 30_000); // 30 detik: batch besar (250 foto) selesai ±15–25 menit
+  console.log("[gallery-worker] aktif — polling foto baru tiap 30 detik (max 8/tick)");
 }
