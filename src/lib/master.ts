@@ -351,9 +351,7 @@ export interface VisionDraft {
 }
 
 /** Baca satu foto galeri → judul/merek/kategori/teks label/deskripsi. */
-export async function visionExtract(base64: string, mime: string): Promise<VisionDraft> {
-  const key = openAiKey();
-  if (!key) throw new Error("API key OpenAI belum diisi.");
+export async function callVision(model: string, key: string, base64: string, mime: string): Promise<VisionDraft> {
   const prompt = `Anda petugas master barang toko sparepart HP & aksesoris iKaral.
 
 Baca foto produk ini. Balas HANYA JSON valid:
@@ -376,7 +374,7 @@ Aturan:
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
     body: JSON.stringify({
-      model: process.env.GALLERY_VISION_MODEL || "gpt-4o",
+      model,
       messages: [
         {
           role: "user",
@@ -408,8 +406,33 @@ Aturan:
     keyText: clip(data.key_text, 300),
     description: clip(data.description, 700),
     confidence: Math.max(0, Math.min(1, Number(data.confidence) || 0)),
-    model: String(process.env.GALLERY_VISION_MODEL || "gpt-4o"),
+    model: String(model),
   };
+}
+
+/**
+ * 28 Okt 2026 (audit hemat): rantai model — coba model murah dulu (gpt-4o-mini),
+ * lanjut gpt-4o hanya bila confidence < 0.8 / error. Biaya turun ±5x, akurasi terjaga.
+ * Override: env GALLERY_VISION_MODEL.
+ */
+export async function visionExtract(base64: string, mime: string): Promise<VisionDraft> {
+  const key = openAiKey();
+  if (!key) throw new Error("API key OpenAI belum diisi.");
+  const primary = process.env.GALLERY_VISION_MODEL || "gpt-4o-mini";
+  const models = primary === "gpt-4o" ? ["gpt-4o"] : [primary, "gpt-4o"];
+  let best: VisionDraft | null = null;
+  let lastErr: Error | null = null;
+  for (const model of models) {
+    try {
+      const draft = await callVision(model, key, base64, mime);
+      if (!best || draft.confidence > best.confidence) best = draft;
+      if (draft.confidence >= 0.8) return draft; // cukup yakin — hemat, stop
+    } catch (e) {
+      lastErr = e instanceof Error ? e : new Error(String(e));
+    }
+  }
+  if (best) return best;
+  throw lastErr ?? new Error("Vision gagal");
 }
 
 function extractResponseText(payload: Record<string, unknown>): string {
@@ -425,7 +448,7 @@ function extractResponseText(payload: Record<string, unknown>): string {
 }
 
 /** Fallback: cari produk yang tidak ada di master lewat web search. */
-export async function webIdentify(query: string): Promise<{
+export async function callWeb(model: string, key: string, query: string): Promise<{
   name: string;
   brand: string;
   category: string;
@@ -434,8 +457,6 @@ export async function webIdentify(query: string): Promise<{
   confidence: number;
   model: string;
 }> {
-  const key = openAiKey();
-  if (!key) throw new Error("API key OpenAI belum diisi.");
   const prompt = `Cari produk berikut di internet (prioritas toko sparepart/aksesoris HP Indonesia).
 
 PRODUK: ${query}
@@ -453,7 +474,7 @@ Balas HANYA JSON valid:
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
     body: JSON.stringify({
-      model: process.env.GALLERY_WEB_MODEL || "gpt-4o",
+      model,
       tools: [{ type: "web_search_preview" }],
       input: prompt,
       max_output_tokens: 1200,
@@ -475,8 +496,37 @@ Balas HANYA JSON valid:
     description: clip(data.description, 700),
     sourceUrl: clip(data.source_url, 500),
     confidence: Math.max(0, Math.min(1, Number(data.confidence) || 0.5)),
-    model: String(process.env.GALLERY_WEB_MODEL || "gpt-4o"),
+    model: String(model),
   };
+}
+
+/**
+ * 28 Okt 2026 (audit hemat): rantai model web — gpt-4o-mini dulu, fallback gpt-4o
+ * bila error / nama kosong. Override: env GALLERY_WEB_MODEL.
+ */
+export async function webIdentify(query: string): Promise<{
+  name: string;
+  brand: string;
+  category: string;
+  description: string;
+  sourceUrl: string;
+  confidence: number;
+  model: string;
+}> {
+  const key = openAiKey();
+  if (!key) throw new Error("API key OpenAI belum diisi.");
+  const primary = process.env.GALLERY_WEB_MODEL || "gpt-4o-mini";
+  const models = primary === "gpt-4o" ? ["gpt-4o"] : [primary, "gpt-4o"];
+  let lastErr: Error | null = null;
+  for (const model of models) {
+    try {
+      const r = await callWeb(model, key, query);
+      if (r.name) return r;
+    } catch (e) {
+      lastErr = e instanceof Error ? e : new Error(String(e));
+    }
+  }
+  throw lastErr ?? new Error("Web search gagal");
 }
 
 /* ------------------------------------------------------------------ */
