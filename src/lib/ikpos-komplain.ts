@@ -16,7 +16,22 @@ import { decryptSecret } from "./crypto";
  */
 
 export const IKPOS_AGENT_ID = "aia_ikpos";
+export const IKPOS_WA_NUMBER = "6285211777718";
 const IKPOS_BASE = "https://pos.ikaral.id";
+
+/** Device/line ikpos (pengirim TIKET KOMPLAIN ke owner — perintah Kapten 28 Okt).
+ *  Line lain DILARANG kirim pesan otomatis ke nomor pribadi owner. */
+export function findIkposDevice(
+  db: ReturnType<typeof getDb>
+): { id?: string; number?: string; store?: string } | undefined {
+  try {
+    return db
+      .prepare(`SELECT id, number, store FROM devices WHERE number = ? LIMIT 1`)
+      .get(IKPOS_WA_NUMBER) as { id?: string; number?: string; store?: string } | undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 function getIkposApiKey(): string {
   try {
@@ -81,6 +96,82 @@ interface KomplainHasil {
   nomorHpCocok?: boolean;
 }
 
+async function callKomplainApi(
+  nota: string,
+  hp: string
+): Promise<{ success?: boolean; data?: {
+  mode?: string;
+  ditemukan?: boolean;
+  terverifikasi?: boolean;
+  alasan?: string;
+  jumlah?: number;
+  hasil?: KomplainHasil[];
+  kontak?: { idCustomer?: string; nama?: string; nomorHp?: string; jumlahService?: number };
+  sumber?: string;
+} } | null> {
+  const key = getIkposApiKey();
+  if (!key || (!nota && !hp)) return null;
+  const base = nota
+    ? `${IKPOS_BASE}/api/v1/internal/komplain/service?${nota ? `nota=${encodeURIComponent(nota)}&` : ""}${hp ? `hp=${encodeURIComponent(hp)}` : ""}`
+    : `${IKPOS_BASE}/api/v1/internal/komplain/kontak?hp=${encodeURIComponent(hp)}`;
+  const res = await fetch(base, {
+    headers: { "x-api-key": key },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) return null;
+  return (await res.json()) as {
+    success?: boolean;
+    data?: {
+      mode?: string;
+      ditemukan?: boolean;
+      terverifikasi?: boolean;
+      alasan?: string;
+      jumlah?: number;
+      hasil?: KomplainHasil[];
+      kontak?: { idCustomer?: string; nama?: string; nomorHp?: string; jumlahService?: number };
+      sumber?: string;
+    };
+  };
+}
+
+/** Label cabang untuk tiket/laporan (perintah Kapten: Manado/Palu WAJIB jelas). */
+export function branchLabelFromCabang(cabang: string): string {
+  const c = String(cabang ?? "").toLowerCase();
+  if (!c) return "";
+  if (/manado|tondano|minahasa|sulut/.test(c)) return "MANADO/TONDANO";
+  if (/palu|sulteng/.test(c)) return "PALU";
+  return String(cabang).toUpperCase();
+}
+
+/** Ringkasan terstruktur untuk TIKET KOMPLAIN: cabang + status garansi (dari data POS). */
+export async function fetchKomplainInfo(
+  body: string,
+  phoneFromJid = ""
+): Promise<{ found: boolean; nama: string; nomorNota: string; cabang: string; garansi: string }> {
+  const empty = { found: false, nama: "", nomorNota: "", cabang: "", garansi: "" };
+  try {
+    const nota = extractNota(body);
+    const hp = extractPhone(body + " " + phoneFromJid);
+    if (!nota && !hp) return empty;
+    const json = await callKomplainApi(nota, hp);
+    const d = json?.data;
+    if (!json?.success || !d) return empty;
+    const h = d.hasil?.[0];
+    const k = d.kontak;
+    return {
+      found: Boolean(d.ditemukan && (h || k)),
+      nama: String(h?.customer?.nama ?? k?.nama ?? ""),
+      nomorNota: String(h?.nomorNota ?? ""),
+      cabang: branchLabelFromCabang(String(h?.cabang ?? "")),
+      garansi: h
+        ? `${h.garansi ? "tertera: " + h.garansi : "tidak tertera di data"} · klaim: ${Array.isArray(h.klaimGaransi) && h.klaimGaransi.length ? "pernah" : "belum ada"}`
+        : "",
+    };
+  } catch {
+    return empty;
+  }
+}
+
 /**
  * Konteks data transaksi POS untuk agent ikpos ("" bila pesan tidak memuat
  * nota/nomor HP — hemat rate limit API).
@@ -93,27 +184,7 @@ export async function fetchKomplainContext(body: string): Promise<string> {
   if (!key) return "";
 
   try {
-    const base = nota
-      ? `${IKPOS_BASE}/api/v1/internal/komplain/service?${nota ? `nota=${encodeURIComponent(nota)}&` : ""}${hp ? `hp=${encodeURIComponent(hp)}` : ""}`
-      : `${IKPOS_BASE}/api/v1/internal/komplain/kontak?hp=${encodeURIComponent(hp)}`;
-    const res = await fetch(base, {
-      headers: { "x-api-key": key },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) return "";
-    const json = (await res.json()) as {
-      success?: boolean;
-      data?: {
-        mode?: string;
-        ditemukan?: boolean;
-        terverifikasi?: boolean;
-        alasan?: string;
-        jumlah?: number;
-        hasil?: KomplainHasil[];
-        kontak?: { idCustomer?: string; nama?: string; nomorHp?: string; jumlahService?: number };
-        sumber?: string;
-      };
-    };
+    const json = await callKomplainApi(nota, hp);
     const d = json?.data;
     if (!json?.success || !d) return "";
 

@@ -27,7 +27,10 @@ import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
 import {
   IKPOS_AGENT_ID,
+  IKPOS_WA_NUMBER,
+  findIkposDevice,
   fetchKomplainContext,
+  fetchKomplainInfo,
   complaintKnowledgeSummary,
   recordComplaint,
   extractPhone as extractWaPhone,
@@ -1828,7 +1831,7 @@ async function maybeAutoReply(
           }
           return;
         }
-        if (!cTags.includes("form_komplain") && info?.kind === "image") {
+        if (!cTags.includes("form_komplain") && info?.kind === "image" && String(agent.id ?? "") !== IKPOS_AGENT_ID) {
           // Foto nota menyusul (mis. setelah handoff) → cek syarat form komplain.
           let angryRecent = false;
           try {
@@ -1961,9 +1964,14 @@ async function maybeAutoReply(
       (handoffKw && body.toLowerCase().includes(handoffKw)) ||
       detectEscalation(agent, body)
     ) {
-      db.prepare(
-        `UPDATE conversations SET handoff = 1, unread = unread + 1, status = 'unread' WHERE id = ?`
-      ).run(convoId);
+      // 28 Okt 2026 (perintah Kapten): agent ikpos TIDAK di-handoff (dia yang
+      // menangani komplain sampai selesai); tiket tetap dikirim ke owner.
+      const isIkposAgent = String(agent.id ?? "") === IKPOS_AGENT_ID;
+      if (!isIkposAgent) {
+        db.prepare(
+          `UPDATE conversations SET handoff = 1, unread = unread + 1, status = 'unread' WHERE id = ?`
+        ).run(convoId);
+      }
 
       // FORM KOMPLAIN (13 Okt 2026, perintah Kapten): berikan formulir HANYA bila
       // pelanggan sangat marah + sudah kirim foto nota + nota menyatakan bergaransi.
@@ -1979,7 +1987,7 @@ async function maybeAutoReply(
           if (!fTags.includes("form_komplain")) {
             const fRisk = scanRiskSignals(body);
             const veryAngry = fRisk.angry_customer || fRisk.rude_words || fRisk.disappointed;
-            if (veryAngry) {
+            if (veryAngry && String(agent.id ?? "") !== IKPOS_AGENT_ID) {
               const fNotas = recentInboundImages(db, convoId);
               if (fNotas.length && (await notaGaransiCheck(agent, fNotas))) {
                 sFormSent = await sendComplaintForm(
@@ -2015,56 +2023,106 @@ async function maybeAutoReply(
 
       // 29 Agu 2026: TIKET KOMPLAIN → laporan ke nomor owner (RAHASIA, tidak
       // pernah bocor ke customer) + konfirmasi tiket ke customer.
+      // 28 Okt 2026 (perintah Kapten): tiket WAJIB dikirim dari LINE IKPOS
+      // (6285211777718) ke nomor pribadi owner + istri — line lain (979791,
+      // 0239, dll) DILARANG kirim pesan otomatis ke nomor pribadi. Sertakan
+      // keterangan CABANG (Palu/Manado) + status garansi dari data POS.
       try {
-        const tck = `TCK-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Math.random()
-          .toString(36)
-          .slice(2, 6)
-          .toUpperCase()}`;
-        const customerWaRaw = fromJid.split("@")[0] ?? "";
-        const customerWaDisplay = customerWaRaw.startsWith("62")
-          ? `0${customerWaRaw.slice(2)}`
-          : customerWaRaw;
-        const tckText =
-          `📋 TIKET KOMPLAIN #${tck}\n` +
-          `━━━━━━━━━━━━━━━━\n` +
-          `👤 Nama: ${customerName}\n` +
-          `📱 WA: ${customerWaDisplay}\n` +
-          `🕐 Waktu: ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Makassar" })}\n` +
-          `📝 Isi pesan:\n"${body.slice(0, 500)}"\n` +
-          `━━━━━━━━━━━━━━━━\n` +
-          `ℹ️ Agent: ${String(agent.name ?? "AI")} — chat sudah dialihkan ke manusia.` +
-          `\n📋 Form komplain: ${sFormSent ? "SUDAH DIKIRIM otomatis (syarat terpenuhi) — tunggu pelanggan mengirim balik." : "belum dikirim (syarat: sangat marah + foto nota bergaransi belum lengkap)."}`;
-        let owners: string[] = [];
+        let tTags: string[] = [];
         try {
-          owners = JSON.parse(String(settings?.owner_wa_numbers ?? "[]"));
+          tTags = JSON.parse(String(convo?.tags ?? "[]")) as string[];
         } catch {
-          owners = [];
+          tTags = [];
         }
-        const ready3 = await waitForDeviceConnected(deviceId, 5000);
-        if (ready3) {
-          for (const ow of owners) {
-            const owJid = /@s\.whatsapp\.net$/.test(ow)
-              ? ow
-              : `${ow.replace(/^0/, "62")}@s.whatsapp.net`;
-            try {
-              await sendTextMessage(deviceId, owJid, tckText);
-            } catch { /* per owner */ }
+        // Agent ikpos: 1 tiket per percakapan (tanpa handoff, tanpa auto-return).
+        if (!isIkposAgent || !tTags.includes("tiket_komplain")) {
+          const tck = `TCK-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-${Math.random()
+            .toString(36)
+            .slice(2, 6)
+            .toUpperCase()}`;
+          const customerWaRaw = fromJid.split("@")[0] ?? "";
+          const customerWaDisplay = customerWaRaw.startsWith("62")
+            ? `0${customerWaRaw.slice(2)}`
+            : customerWaRaw;
+          // Label cabang (data POS → fallback toko line penerima).
+          let infoK = { found: false, nama: "", nomorNota: "", cabang: "", garansi: "" };
+          try {
+            infoK = await fetchKomplainInfo(body, customerWaRaw);
+          } catch { /* lookup opsional */ }
+          let branchLabel = infoK.cabang;
+          if (!branchLabel) {
+            const stRow = db.prepare(`SELECT store FROM devices WHERE id = ?`).get(deviceId) as
+              | { store?: string }
+              | undefined;
+            const st = String(stRow?.store ?? "").toLowerCase();
+            if (/manado|tondano|minahasa/.test(st)) branchLabel = "MANADO/TONDANO";
+            else if (/palu/.test(st)) branchLabel = "PALU";
           }
-          const confirmMsg = sFormSent
-            ? `Baik kak, komplain kakak sudah saya catat dengan tiket #${tck} 🙏\n` +
-              `📋 Mohon isi formulir komplain yang saya kirim di atas ya kak, lalu kirimkan kembali ke chat ini. Setelah form kami terima, admin akan segera memeriksa & menghubungi kakak.`
-            : `Baik kak, komplain kakak akan saya teruskan ke admin, mohon ditunggu ya 🙏\n` +
-              `Komplain kakak sudah tercatat dengan tiket #${tck} — admin akan segera menghubungi.`;
-          const sentC = await sendTextMessage(deviceId, fromJid, confirmMsg);
-          if (sentC) {
-            persistOutMessage(db, convoId, confirmMsg, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
-            db.prepare(
-              `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
-            ).run(confirmMsg, new Date().toISOString(), convoId);
+          if (!branchLabel) branchLabel = "BELUM JELAS";
+          const tckText =
+            `📋 TIKET KOMPLAIN #${tck}\n` +
+            `━━━━━━━━━━━━━━━━\n` +
+            `📍 CABANG: ${branchLabel}\n` +
+            `👤 Nama: ${customerName}\n` +
+            `📱 WA: ${customerWaDisplay}\n` +
+            `🕐 Waktu: ${new Date().toLocaleString("id-ID", { timeZone: "Asia/Makassar" })}\n` +
+            `📝 Isi pesan:\n"${body.slice(0, 500)}"\n` +
+            (infoK.nomorNota ? `📄 Nota: ${infoK.nomorNota}\n` : "") +
+            (infoK.garansi ? `🛡️ Garansi (data POS): ${infoK.garansi}\n` : "") +
+            `━━━━━━━━━━━━━━━━\n` +
+            `ℹ️ Sumber line: ${String(agent.name ?? "AI")} — ditangani agent komplain ikpos.` +
+            `\n📋 Form komplain: ${sFormSent ? "SUDAH DIKIRIM otomatis (syarat terpenuhi) — tunggu pelanggan mengirim balik." : "menunggu verifikasi data & arahan agent."}`;
+          let owners: string[] = [];
+          try {
+            owners = JSON.parse(String(settings?.owner_wa_numbers ?? "[]"));
+          } catch {
+            owners = [];
+          }
+          // Pengirim tiket = LINE IKPOS saja (777718).
+          const ikposDev = findIkposDevice(db);
+          const sendDeviceId = String(ikposDev?.id ?? "");
+          const ready3 = sendDeviceId ? await waitForDeviceConnected(sendDeviceId, 5000) : false;
+          if (ready3) {
+            for (const ow of owners) {
+              const owJid = /@s\.whatsapp\.net$/.test(ow)
+                ? ow
+                : `${ow.replace(/^0/, "62")}@s.whatsapp.net`;
+              try {
+                await sendTextMessage(sendDeviceId, owJid, tckText);
+              } catch { /* per owner */ }
+            }
+            if (isIkposAgent) {
+              // Tandai tiket terkirim (1x per percakapan) — AI ikpos lanjut wawancara.
+              const newTags = Array.from(new Set([...tTags, "tiket_komplain"]));
+              db.prepare(`UPDATE conversations SET tags = ? WHERE id = ?`).run(JSON.stringify(newTags), convoId);
+            } else {
+              const confirmMsg = sFormSent
+                ? `Baik kak, komplain kakak sudah saya catat dengan tiket #${tck} 🙏\n` +
+                  `📋 Mohon isi formulir komplain yang saya kirim di atas ya kak, lalu kirimkan kembali ke chat ini. Setelah form kami terima, admin akan segera memeriksa & menghubungi kakak.`
+                : `Baik kak, komplain kakak akan saya teruskan ke admin, mohon ditunggu ya 🙏\n` +
+                  `Komplain kakak sudah tercatat dengan tiket #${tck} — admin akan segera menghubungi.`;
+              const sentC = await sendTextMessage(deviceId, fromJid, confirmMsg);
+              if (sentC) {
+                persistOutMessage(db, convoId, confirmMsg, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+                db.prepare(
+                  `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+                ).run(confirmMsg, new Date().toISOString(), convoId);
+              }
+            }
+          } else {
+            // Line ikpos offline → JANGAN kirim dari line lain (dilarang Kapten).
+            try {
+              monitorEvent(
+                "handoff",
+                `⚠️ TIKET KOMPLAIN GAGAL terkirim — line ikpos (777718) offline`,
+                `Komplain dari ${customerName} (${customerWaDisplay}) — cabang ${branchLabel}. Tiket belum terkirim ke nomor pribadi. Cek koneksi line ikpos.`,
+                { customerId, convoId, deviceId }
+              );
+            } catch { /* notif opsional */ }
           }
         }
       } catch { /* alert aman */ }
-      return;
+      if (!isIkposAgent) return;
     }
 
     // HANDOFF SERVICE KE CS (14 Okt 2026, perintah Kapten): line SALES (Nevra)
@@ -2240,6 +2298,20 @@ async function maybeAutoReply(
             : ``)
       : "";
     if (msgCount.c <= 1) {
+      // 28 Okt 2026 (perintah Kapten): line IKPOS (komplain) — sapaan awal khusus.
+      if (String(agent.id ?? "") === IKPOS_AGENT_ID) {
+        const ikposGreeting =
+          "hay kak apa nih yang bisa ikpos bantu yang menyangkut komplainan kakak...";
+        logAutoReply("greeting-ikpos", convoId, body, deviceId);
+        const readyG = await waitForDeviceConnected(deviceId, 5000);
+        if (readyG) {
+          const sentG = await sendTextMessage(deviceId, fromJid, ikposGreeting);
+          if (sentG) {
+            persistOutMessage(db, convoId, ikposGreeting, String(agent.name ?? "ikpos"), deviceId, "text", String(agent.id ?? ""));
+          }
+        }
+        return;
+      }
       // 17 Okt 2026 (perintah Kapten): Nevra (sales, price_source='produk') memakai
       // sapaan AKTIF 2 pesan — perkenalan (jam + nama) lalu tawaran produk laris
       // selisih ±5 detik — BUKAN greeting toko statis.
