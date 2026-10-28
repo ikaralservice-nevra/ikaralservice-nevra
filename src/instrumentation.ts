@@ -50,6 +50,21 @@ export async function register() {
     if (typeof pf.unref === "function") pf.unref();
     console.log("[boot] price follow-up loop aktif (interval 3 detik)");
 
+    // 28 Okt 2026 (perintah Kapten): follow-up BOOKING SERVICE iKiko — 2x
+    // (+8 menit, besok 13:00 WITA), lembut & ramah. Dicek tiap 60 detik.
+    const sb = setInterval(() => {
+      void (async () => {
+        try {
+          const { runServiceBookingFollowUps } = await import("@/lib/baileys-sockets");
+          await runServiceBookingFollowUps();
+        } catch {
+          /* follow-up booking aman */
+        }
+      })();
+    }, 60 * 1000);
+    if (typeof sb.unref === "function") sb.unref();
+    console.log("[boot] follow-up booking service iKiko aktif (interval 60 detik)");
+
     // Watchdog koneksi (22 Agu 2026): tiap 60 detik pastikan semua device paired
     // punya socket hidup. Kalau socket hilang (disconnect yang tidak auto-reconnect),
     // startQrSession() akan memuat ulang creds dari disk & tersambung tanpa QR.

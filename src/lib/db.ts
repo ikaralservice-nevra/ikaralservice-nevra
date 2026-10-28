@@ -484,6 +484,92 @@ export function ensureSchema() {
   `);
   // 26 Okt 2026 (perintah Kapten): tugas restock ke manusia — agent sales tidak
   // boleh bilang "kosong"; barang dicarikan admin/toko lokal 1–3 jam.
+  // 28 Okt 2026 (perintah Kapten): BOOKING SERVICE iKiko — kupon booking,
+  // komplain, dan home service. TERPISAH dari orders produk Nevra supaya
+  // stok/omzet/COD tidak tersentuh.
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS service_bookings (
+      id TEXT PRIMARY KEY,
+      code TEXT NOT NULL,
+      conversation_id TEXT NOT NULL DEFAULT '',
+      customer_id TEXT NOT NULL DEFAULT '',
+      device_id TEXT NOT NULL DEFAULT '',
+      agent_id TEXT NOT NULL DEFAULT '',
+      source TEXT NOT NULL DEFAULT 'whatsapp',
+      customer_name TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      brand TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      complaint TEXT NOT NULL DEFAULT '',
+      actual_damage TEXT NOT NULL DEFAULT '',
+      condition_note TEXT NOT NULL DEFAULT '',
+      est_cost TEXT NOT NULL DEFAULT '',
+      est_duration TEXT NOT NULL DEFAULT '',
+      technician_id TEXT NOT NULL DEFAULT '',
+      technician_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'menunggu_data',
+      lat REAL,
+      lng REAL,
+      location_label TEXT NOT NULL DEFAULT '',
+      distance_m INTEGER NOT NULL DEFAULT 0,
+      kupon_path TEXT NOT NULL DEFAULT '',
+      kupon_sent_at TEXT,
+      followup1_at TEXT,
+      followup1_sent_at TEXT,
+      followup2_at TEXT,
+      followup2_sent_at TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_service_bookings_status ON service_bookings (status, followup1_at);
+    CREATE INDEX IF NOT EXISTS idx_service_bookings_convo ON service_bookings (conversation_id, created_at);
+  `);
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS service_complaints (
+      id TEXT PRIMARY KEY,
+      code TEXT NOT NULL,
+      customer_id TEXT NOT NULL DEFAULT '',
+      customer_name TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      agent_id TEXT NOT NULL DEFAULT '',
+      agent_name TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL DEFAULT 'service',
+      item_name TEXT NOT NULL DEFAULT '',
+      complaint TEXT NOT NULL DEFAULT '',
+      warranty_status TEXT NOT NULL DEFAULT 'unknown',
+      status TEXT NOT NULL DEFAULT 'baru',
+      resolution TEXT NOT NULL DEFAULT '',
+      booking_id TEXT,
+      order_id TEXT,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS home_service_requests (
+      id TEXT PRIMARY KEY,
+      code TEXT NOT NULL,
+      conversation_id TEXT NOT NULL DEFAULT '',
+      customer_id TEXT NOT NULL DEFAULT '',
+      customer_name TEXT NOT NULL DEFAULT '',
+      phone TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      lat REAL,
+      lng REAL,
+      distance_m INTEGER NOT NULL DEFAULT 0,
+      agent_id TEXT NOT NULL DEFAULT '',
+      brand TEXT NOT NULL DEFAULT '',
+      model TEXT NOT NULL DEFAULT '',
+      complaint TEXT NOT NULL DEFAULT '',
+      condition_note TEXT NOT NULL DEFAULT '',
+      technician_id TEXT NOT NULL DEFAULT '',
+      technician_name TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'baru',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+  `);
   conn.exec(`
     CREATE TABLE IF NOT EXISTS restock_tasks (
       id TEXT PRIMARY KEY,

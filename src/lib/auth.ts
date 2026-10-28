@@ -7,7 +7,7 @@ import crypto from "node:crypto";
  * (edge, Web Crypto) DAN di server (node crypto) — format identik.
  */
 
-export type Role = "owner" | "admin" | "user" | "agent";
+export type Role = "owner" | "admin" | "user" | "agent" | "kasir" | "teknisi";
 
 // 02 Sep 2026 (audit keamanan): secret token WAJIB ada di production.
 // Fallback hanya untuk development. Kalau kosong saat production, GAGAL KERAS.
@@ -65,7 +65,7 @@ export function verifyToken(token: string): TokenPayload | null {
     if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expect))) return null;
     const data = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as TokenPayload;
     if (!data.exp || Date.now() > data.exp) return null;
-    if (data.r !== "owner" && data.r !== "admin" && data.r !== "user" && data.r !== "agent") return null;
+    if (data.r !== "owner" && data.r !== "admin" && data.r !== "user" && data.r !== "agent" && data.r !== "kasir" && data.r !== "teknisi") return null;
     return data;
   } catch {
     return null;
@@ -98,7 +98,8 @@ export function requireAuth(
   const method = String(req.method ?? "GET").toUpperCase();
   if (method === "DELETE" && data.r !== "owner") return null;
   if (method === "POST" || method === "PATCH" || method === "PUT") {
-    if (data.r === "user") return null;
+    // 28 Okt 2026: role kasir & teknisi = READ-ONLY (semua status hanya lihat).
+    if (data.r === "user" || data.r === "kasir" || data.r === "teknisi") return null;
     if (data.r === "agent" && !opts?.agentWrite) return null;
   }
   return { userId: data.u, role: data.r };

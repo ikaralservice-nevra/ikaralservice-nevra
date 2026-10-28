@@ -59,7 +59,12 @@ export async function POST(req: NextRequest) {
       | { id: string; email: string; name: string; password_hash: string | null; role: string }
       | undefined;
     if (agent && agent.password_hash && verifyPassword(password, agent.password_hash)) {
-      sessionUser = { id: agent.id, email: agent.email, name: agent.name, role: "agent" };
+      // 28 Okt 2026 (perintah Kapten): role kasir/teknisi dari agents.role.
+      // KEAMANAN: role owner/admin di tabel agents TIDAK pernah diangkat ke
+      // session (mencegah eskalasi privilege) — selain kasir/teknisi tetap "agent".
+      const agentRole =
+        agent.role === "kasir" || agent.role === "teknisi" ? (agent.role as Role) : ("agent" as Role);
+      sessionUser = { id: agent.id, email: agent.email, name: agent.name, role: agentRole };
     }
   }
 

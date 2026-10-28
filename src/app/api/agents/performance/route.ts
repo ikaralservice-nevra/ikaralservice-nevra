@@ -23,7 +23,9 @@ export async function GET(req: NextRequest) {
       `SELECT a.id AS agent_id, a.name AS agent_name,
         (SELECT COUNT(*) FROM conversations c WHERE c.assigned_agent_id = a.id) AS conversations,
         (SELECT COUNT(*) FROM orders o WHERE o.assigned_agent_id = a.id AND o.paid_at IS NOT NULL) AS closed,
-        (SELECT COALESCE(SUM(o.total), 0) FROM orders o WHERE o.assigned_agent_id = a.id AND o.paid_at IS NOT NULL) AS revenue
+        (SELECT COALESCE(SUM(o.total), 0) FROM orders o WHERE o.assigned_agent_id = a.id AND o.paid_at IS NOT NULL) AS revenue,
+        (SELECT COUNT(*) FROM service_bookings b WHERE b.agent_id = a.id AND b.status != 'batal') AS bookings,
+        (SELECT COUNT(*) FROM service_bookings b WHERE b.agent_id = a.id AND b.kupon_sent_at IS NOT NULL) AS kupon
        FROM ai_agents a ORDER BY revenue DESC`
     )
     .all() as Record<string, unknown>[];
@@ -34,6 +36,8 @@ export async function GET(req: NextRequest) {
     conversations: Number(r.conversations),
     closed: Number(r.closed),
     revenue: Number(r.revenue),
+    bookings: Number(r.bookings ?? 0),
+    kupon: Number(r.kupon ?? 0),
   }));
 
   return NextResponse.json({ performance });

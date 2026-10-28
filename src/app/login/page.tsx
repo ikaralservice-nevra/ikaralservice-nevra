@@ -26,7 +26,9 @@ export default function LoginPage() {
         setError(data.error || "Gagal login");
         return;
       }
-      window.location.href = "/";
+      // 28 Okt 2026: role read-only (kasir/teknisi) langsung ke Inbox.
+      const roleHome: Record<string, string> = { kasir: "/inbox", teknisi: "/inbox" };
+      window.location.href = roleHome[data?.user?.role] || "/";
     } catch {
       setError("Terjadi kesalahan jaringan");
     } finally {

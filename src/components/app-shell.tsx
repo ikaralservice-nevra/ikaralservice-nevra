@@ -38,13 +38,18 @@ function BrandMark() {
 
 // 08 Sep 2026: menu role "agent" (human agent login) SANGAT TERBATAS —
 // hanya Dashboard, Inbox/Chat, dan Orders (lihat status pesanan pelanggan).
-const AGENT_ALLOWED_HREFS = ["/", "/inbox", "/orders"];
+// 28 Okt 2026 (perintah Kapten): role kasir & teknisi = READ-ONLY, menu dibatasi.
+const ROLE_ALLOWED_HREFS: Record<string, string[]> = {
+  agent: ["/", "/inbox", "/orders"],
+  kasir: ["/inbox", "/orders"],
+  teknisi: ["/inbox", "/orders", "/orders/booking", "/orders/komplain", "/orders/home-service"],
+};
 
 function NavLinks({ onNavigate, role }: { onNavigate?: () => void; role?: string }) {
   const pathname = usePathname();
   const canSee = (href: string, roles?: string[]) => {
-    // 29 Sep 2026: role "agent" tetap sangat terbatas.
-    if (role === "agent") return AGENT_ALLOWED_HREFS.includes(href);
+    // 28 Okt 2026: role terbatas (agent/kasir/teknisi) → filter per daftar.
+    if (role && ROLE_ALLOWED_HREFS[role]) return ROLE_ALLOWED_HREFS[role].includes(href);
     // Menu bertanda roles hanya tampil untuk role terdaftar (mis. owner-only).
     if (roles && roles.length > 0) return roles.includes(role ?? "");
     return true;
@@ -157,7 +162,16 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     api.authMe()
-      .then((r) => setUser(r.user ? { name: r.user.name, role: r.user.role } : null))
+      .then((r) => {
+        const u = r.user ?? null;
+        setUser(u ? { name: u.name, role: u.role } : null);
+        // 28 Okt 2026: guard URL langsung — role terbatas (agent/kasir/teknisi)
+        // tidak bisa membuka halaman di luar daftarnya via URL manual.
+        const allowed = u ? ROLE_ALLOWED_HREFS[u.role] : null;
+        if (allowed && !allowed.includes(window.location.pathname)) {
+          window.location.href = allowed[0];
+        }
+      })
       .catch((e) => {
         setUser(null);
         // Belum login → redirect ke /login (kecuali sudah di /login).

@@ -188,6 +188,11 @@ export default function DashboardPage() {
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm font-medium text-text">{p.agentName}</p>
+                    {(p.bookings ?? 0) > 0 && (
+                      <p className="text-[10px] text-text-muted">
+                        🎟️ {p.bookings} booking service · {p.kupon ?? 0} kupon terbit
+                      </p>
+                    )}
                     <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-surface-2">
                       <div
                         className="h-full rounded-full bg-primary transition-all duration-300"
@@ -198,7 +203,7 @@ export default function DashboardPage() {
                     </div>
                   </div>
                   <p className="shrink-0 text-xs font-semibold text-text-soft">
-                    {formatRupiahCompact(p.revenue)}
+                    {(p.bookings ?? 0) > 0 && p.revenue === 0 ? `🎟️ ${p.bookings} booking` : formatRupiahCompact(p.revenue)}
                   </p>
                 </div>
               ))

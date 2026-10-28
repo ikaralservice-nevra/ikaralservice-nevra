@@ -51,6 +51,24 @@ import { searchKnowledge } from "./web-search";
 import { saveIncomingMessageMedia, saveOutgoingMessageMedia, readMessageMedia } from "./message-media";
 import { extractOcrText } from "./ocr";
 import { getAgentDataAccess, getAgentProductScope, productIsInAgentScope, type AgentProductScope } from "./agent-api";
+import {
+  IKIKO_AGENT_ID,
+  createDraftBooking,
+  getActiveBooking,
+  parseBookingTemplate,
+  updateBookingFromTemplate,
+  updateBookingEstimate,
+  finalizeBookingWithLocation,
+  setKuponSent,
+  cancelPendingFollowUps,
+  dueFollowUps,
+  markFollowUpSent,
+  bookingTemplateText,
+  BOOKING_SHARELOK_TEXT,
+  BOOKING_FOLLOWUP_TEXT,
+  BOOKING_DONE_PREFIX,
+  resolveBookingSource,
+} from "./service-booking";
 
 // Dynamic import to keep Baileys out of the client bundle (server only).
 let baileysPromise: Promise<typeof import("@whiskeysockets/baileys")> | null = null;
@@ -1621,6 +1639,139 @@ async function maybeAutoReply(
       | Record<string, unknown>
       | undefined;
 
+    // 28 Okt 2026 (perintah Kapten): BOOKING SERVICE iKiko — digate HANYA untuk
+    // agent iKiko. Nevra / order produk TIDAK tersentuh. Aturan emas Kapten:
+    // KUPON hanya terbit setelah PESAN LOKASI (sharelok, kode pesan location)
+    // masuk — bukan teks, bukan alamat ketikan. Ini pemicu kepercayaan bahwa
+    // calon customer NYATA (filter kompetitor/heaters).
+    const isIkikoBooking = String(agent.id ?? "") === IKIKO_AGENT_ID;
+    if (isIkikoBooking) {
+      const booking = getActiveBooking(db, convoId);
+      // (a) SHARELOK masuk → verifikasi → kupon service terbit.
+      if (
+        booking &&
+        String(info?.kind ?? "") === "location" &&
+        info?.geo &&
+        Number.isFinite(Number(info.geo.lat))
+      ) {
+        const lat = Number(info.geo.lat);
+        const lng = Number(info.geo.lng);
+        const fin = finalizeBookingWithLocation(db, booking.id, lat, lng);
+        cancelPendingFollowUps(db, booking.id);
+        try {
+          const cust = db
+            .prepare(`SELECT name, phone, wa FROM customers WHERE id = ?`)
+            .get(customerId) as { name?: string; phone?: string; wa?: string } | undefined;
+          const phone = String(fin?.phone || cust?.wa || cust?.phone || "").replace(/[^\d]/g, "");
+          const src = resolveBookingSource(db, phone);
+          const { buildServiceKuponPng } = await import("./service-kupon");
+          const devRow = db.prepare(`SELECT number, store FROM devices WHERE id = ?`).get(deviceId) as
+            | { number?: string; store?: string }
+            | undefined;
+          const isSulut = storeForDevice(String(devRow?.store ?? ""))?.id === "tondano";
+          const png = await buildServiceKuponPng({
+            code: String(fin?.code ?? booking.code),
+            createdAt: String(fin?.created_at ?? booking.created_at),
+            customerName: String(fin?.customer_name || cust?.name || customerName || "Pelanggan"),
+            phone,
+            address: String(fin?.address || ""),
+            brand: String(fin?.brand || ""),
+            model: String(fin?.model || ""),
+            complaint: String(fin?.complaint || ""),
+            actualDamage: String(fin?.actual_damage || ""),
+            estCost: String(fin?.est_cost || ""),
+            estDuration: String(fin?.est_duration || ""),
+            technician: String(fin?.technician_name || ""),
+            source: src,
+            storeName: isSulut ? "iKARAL Tondano" : "iKARAL Palu",
+            storeLine: isSulut
+              ? "Jl. Sam Ratulangi Lingkar I, Wawalintouan, Tondano Timur"
+              : "Jl. H. Hayun, Besusu Bar., Palu Timur",
+          });
+          const code = String(fin?.code ?? booking.code);
+          const readyK = await waitForDeviceConnected(deviceId, 5000);
+          const sockK = sockets.get(deviceId) as unknown as {
+            sendMessage?: (jid: string, content: { image?: Buffer; caption?: string }) => Promise<unknown>;
+          } | null;
+          if (readyK && sockK?.sendMessage && png?.length) {
+            const caption =
+              `${BOOKING_DONE_PREFIX}\nNo. booking: ${code}\n` +
+              "Simpan kupon ini ya kak — tunjukkan saat menyerahkan unit di store 🙏";
+            await sockK.sendMessage(fromJid, { image: png, caption });
+            // Simpan file kupon (best-effort) + record ke laman Booking Service.
+            try {
+              const fsK = await import("node:fs");
+              const pathK = await import("node:path");
+              const dirK = pathK.join(process.env.IKARAL_DATA_DIR || ".data", "kupon-service");
+              fsK.mkdirSync(dirK, { recursive: true });
+              const fileK = pathK.join(dirK, `${code.replace(/[^a-zA-Z0-9-]/g, "")}.png`);
+              fsK.writeFileSync(fileK, png);
+              setKuponSent(db, booking.id, fileK);
+            } catch {
+              setKuponSent(db, booking.id, "");
+            }
+            persistOutMessage(db, convoId, `🎟️ Kupon Booking Service ${code}`, String(agent.name ?? "AI"), deviceId, "image", String(agent.id ?? ""), {
+              buffer: png,
+              mime: "image/png",
+              name: `Kupon-${code.replace(/[^a-zA-Z0-9-]/g, "")}.png`,
+            });
+            try {
+              monitorEvent(
+                "booking_kupon",
+                `🎟️ KUPON BOOKING SERVICE ${code}`,
+                `${String(fin?.customer_name || customerName)} · ${String(fin?.brand || "")} ${String(fin?.model || "")} · sumber ${src}`,
+                { code, customerId, convoId, deviceId, source: src }
+              );
+            } catch { /* notif opsional */ }
+          }
+        } catch {
+          /* kupon best-effort — jangan gagalkan chat */
+        }
+        logAutoReply("service-booking-sharelok", convoId, body, deviceId);
+        return;
+      }
+      // (b) Customer mengirim balik template data booking → proses deterministik.
+      if (booking && booking.status === "menunggu_data" && body && /nama\s*[:=]/i.test(body)) {
+        const parsed = parseBookingTemplate(body);
+        if (parsed && (parsed.address || parsed.brand || parsed.model)) {
+          updateBookingFromTemplate(db, booking.id, parsed);
+          const readyT = await waitForDeviceConnected(deviceId, 5000);
+          if (readyT) {
+            const sentT = await sendTextMessage(deviceId, fromJid, BOOKING_SHARELOK_TEXT);
+            if (sentT) {
+              persistOutMessage(db, convoId, BOOKING_SHARELOK_TEXT, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+            }
+          }
+          logAutoReply("service-booking-data", convoId, body, deviceId);
+          return;
+        }
+      }
+      // (c) Safety net: template data booking masuk tapi AI lupa menulis direktif
+      //     BOOKING → tetap buat draft agar customer tidak ditinggalkan.
+      if (!booking && body && /nama\s*[:=]/i.test(body) && /(merk|brand|tipe|type|keluhan)\s*[:=]/i.test(body)) {
+        const parsed2 = parseBookingTemplate(body);
+        if (parsed2 && parsed2.name && parsed2.phone && (parsed2.brand || parsed2.model)) {
+          const bk2 = createDraftBooking(db, {
+            conversationId: convoId,
+            customerId,
+            deviceId,
+            agentId: String(agent.id ?? ""),
+            customerName: parsed2.name,
+          });
+          updateBookingFromTemplate(db, bk2.id, parsed2);
+          const readyT2 = await waitForDeviceConnected(deviceId, 5000);
+          if (readyT2) {
+            const sentT2 = await sendTextMessage(deviceId, fromJid, BOOKING_SHARELOK_TEXT);
+            if (sentT2) {
+              persistOutMessage(db, convoId, BOOKING_SHARELOK_TEXT, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+            }
+          }
+          logAutoReply("service-booking-safety", convoId, body, deviceId);
+          return;
+        }
+      }
+    }
+
     // FORM KOMPLAIN (13 Okt 2026): (a) pelanggan mengirim BALIK form terisi →
     // konfirmasi otomatis "sudah diterima"; (b) foto nota menyusul → kirim form
     // bila syarat (marah + nota + garansi) terpenuhi.
@@ -2233,6 +2384,9 @@ async function maybeAutoReply(
 
     // Indikator mengetik biar terasa manusia (tidak fatal kalau gagal).
     void sendTyping(deviceId, fromJid);
+    // 28 Okt 2026 (perintah Kapten): iKiko "berpikir" — bubble mengetik tetap
+    // hidup selama model menganalisa (HANYA iKiko; Nevra tidak disentuh).
+    const stopIkikoTyping = isIkikoBooking ? startIkikoTypingLoop(deviceId, fromJid) : null;
 
     // 29 Agu 2026: pesan media (foto/audio/PDF) → download → proses multimodal.
     // 30 Agu 2026: audio & PDF diproses GEMINI (satu-satunya yg support inline
@@ -2364,7 +2518,22 @@ async function maybeAutoReply(
         "Maaf kak, fotonya belum bisa saya buka 🙏 Boleh ketikkan keterangannya (mis. jenis kerusakan atau nama produk) biar saya bantu?";
     }
     const rawText = reply ? String(reply).trim() : "";
+    if (stopIkikoTyping) stopIkikoTyping();
     let { cleanText, orderDirective, addressDirective, imageDirectives, negoDirective, alurDirective } = extractOrderDirective(rawText);
+    // 28 Okt 2026 (perintah Kapten): direktif BOOKING: MULAI + ESTIMASI (iKiko).
+    // AI hanya MENYATAKAN niat; sistem yang membuat draft booking & kupon.
+    let bookingStart = false;
+    let bookingEstCost = "";
+    let bookingEstDur = "";
+    if (isIkikoBooking) {
+      bookingStart = /^\s*BOOKING\s*:\s*MULAI\s*$/im.test(rawText);
+      const estM = rawText.match(/^\s*ESTIMASI\s*:\s*([^|\n]+?)\s*(?:\|\s*([^\n]+))?\s*$/im);
+      if (estM) {
+        bookingEstCost = estM[1].trim();
+        bookingEstDur = String(estM[2] ?? "").trim();
+      }
+      cleanText = cleanText.replace(/^\s*(BOOKING|ESTIMASI)\s*:.*$/gim, "").trim();
+    }
     // 20 Okt 2026 (perintah Kapten): share-location TANPA order tertunda.
     // Dulu AI bisa menjawab "pesanannya sudah saya buatkan" padahal tidak ada
     // baris ORDER & tidak ada order di DB. Paksa model menulis ORDER dari
@@ -2454,6 +2623,34 @@ async function maybeAutoReply(
         "Maaf kak, untuk harga modal & margin itu rahasia toko ya 😊 yang pasti harga yang saya kasih sudah terbaik.";
     }
 
+    // 28 Okt 2026 (perintah Kapten): customer setuju booking → AI menulis
+    // BOOKING: MULAI → sistem buat draft + minta data template. Kupon TETAP
+    // menunggu sharelok (kode pesan location), tidak bisa dipalsukan lewat teks.
+    if (bookingStart) {
+      const existBk = getActiveBooking(db, convoId);
+      const bk =
+        existBk ??
+        createDraftBooking(db, {
+          conversationId: convoId,
+          customerId,
+          deviceId,
+          agentId: String(agent.id ?? ""),
+          customerName,
+        });
+      if (bookingEstCost || bookingEstDur) {
+        updateBookingEstimate(db, bk.id, bookingEstCost, bookingEstDur);
+      }
+      finalText = `${finalText ? finalText + "\n\n" : ""}${bookingTemplateText(customerName, "")}`;
+      try {
+        monitorEvent(
+          "booking_created",
+          "📝 BOOKING SERVICE BARU",
+          `${customerName} · ${bk.code} · menunggu data + sharelok`,
+          { code: bk.code, customerId, convoId, deviceId }
+        );
+      } catch { /* notif opsional */ }
+    }
+
     // F1: catat kuota harga kalau balasan menyebut harga (Rp...) untuk kategori tsb.
     if (quotaCategory && /\bRp\s?[\d.,]+/.test(rawText)) {
       incPriceQuota(db, customerId, quotaCategory);
@@ -2493,6 +2690,9 @@ async function maybeAutoReply(
     let sentAny = false;
     let lastText = "";
     if (finalText) {
+      // 28 Okt 2026 (perintah Kapten): iKiko jangan jawab instan — jeda
+      // "berpikir" natural sebelum kirim (HANYA iKiko).
+      if (isIkikoBooking) await ikikoThinkingDelay(finalText.length);
       // 9 Okt 2026: bubble "mengetik" dulu biar natural (perintah Kapten).
       await humanTyping(deviceId, fromJid, finalText.length);
       const sent = await sendTextMessage(deviceId, fromJid, finalText);
@@ -2834,6 +3034,55 @@ async function humanTyping(deviceId: string, jid: string, textLen: number) {
     await new Promise((r) => setTimeout(r, Math.min(800, Math.round(ms / 2))));
   } catch {
     /* indikator mengetik aman */
+  }
+}
+
+/** 28 Okt 2026 (perintah Kapten): bubble "mengetik" iKiko tetap hidup selama
+ *  model menganalisa — HANYA iKiko. Nevra tidak disentuh. */
+function startIkikoTypingLoop(deviceId: string, jid: string): () => void {
+  void sendTyping(deviceId, jid);
+  const t = setInterval(() => {
+    void sendTyping(deviceId, jid);
+  }, 5000);
+  return () => clearInterval(t);
+}
+
+/** Jeda "berpikir" natural iKiko: 3–7 detik sesuai panjang balasan.
+ *  Jangan jawab instan — jangan pula membuat customer menunggu puluhan detik. */
+async function ikikoThinkingDelay(textLen: number): Promise<void> {
+  const ms = Math.min(7000, 3200 + Math.min(3800, Math.round((textLen || 20) * 12)));
+  await new Promise((r) => setTimeout(r, ms));
+}
+
+/** Follow-up booking service (2x: +8 menit, besok 13:00 WITA) — Wajib lembut,
+ *  ramah, baik. Berhenti begitu sharelok masuk (status berubah).
+ *  Dipanggil loop 60 detik dari instrumentation. */
+export async function runServiceBookingFollowUps(): Promise<void> {
+  try {
+    const db = getDb();
+    const due = dueFollowUps(db);
+    for (const b of due) {
+      try {
+        const stage: 1 | 2 = b.fu_stage === 2 ? 2 : 1;
+        const jid = b.phone ? `${normalizeWaNumber(b.phone)}@s.whatsapp.net` : "";
+        if (!jid || !b.device_id) continue;
+        const ready = await waitForDeviceConnected(b.device_id, 5000);
+        if (!ready) continue;
+        const text = BOOKING_FOLLOWUP_TEXT[stage];
+        const sent = await sendTextMessage(b.device_id, jid, text);
+        if (sent) {
+          markFollowUpSent(db, b.id, stage);
+          if (b.conversation_id) {
+            persistOutMessage(db, b.conversation_id, text, "iKiko", b.device_id, "text", b.agent_id || "");
+          }
+          logAutoReply(`service-booking-followup${stage}`, b.conversation_id, text, b.device_id);
+        }
+      } catch {
+        /* per-booking aman */
+      }
+    }
+  } catch {
+    /* sweep aman */
   }
 }
 

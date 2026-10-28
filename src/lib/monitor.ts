@@ -46,6 +46,8 @@ export type MonitorEventType =
   | "daily_recap"
   | "form_komplain"
   | "form_komplain_diterima"
+  | "booking_created"
+  | "booking_kupon"
   | "cs_handoff"
   | "new_incoming"
   | "device_offline";

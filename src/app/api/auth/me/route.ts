@@ -13,13 +13,14 @@ export async function GET(req: NextRequest) {
   const db = getDb();
 
   // 08 Sep 2026: token role "agent" → identitas dari tabel agents (human agent).
-  if (data.r === "agent") {
+  // 28 Okt 2026: role kasir & teknisi (login multi-user) juga dari tabel agents.
+  if (data.r === "agent" || data.r === "kasir" || data.r === "teknisi") {
     const a = db.prepare(`SELECT id, name, email, role FROM agents WHERE id = ?`).get(data.u) as
       | { id: string; name: string; email: string; role: string }
       | undefined;
     if (!a) return NextResponse.json({ user: null }, { status: 401 });
     return NextResponse.json({
-      user: { id: a.id, email: a.email, name: a.name, role: "agent", agentRole: a.role },
+      user: { id: a.id, email: a.email, name: a.name, role: data.r, agentRole: a.role },
     });
   }
 

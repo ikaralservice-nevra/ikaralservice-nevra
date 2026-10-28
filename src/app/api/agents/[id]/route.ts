@@ -7,7 +7,7 @@ import type { AgentRole, AgentStatus } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-const ROLES: AgentRole[] = ["owner", "admin", "agent"];
+const ROLES: AgentRole[] = ["owner", "admin", "agent", "kasir", "teknisi"];
 const STATUSES: AgentStatus[] = ["online", "offline", "busy"];
 
 export async function PATCH(

@@ -12,7 +12,7 @@ export type OrderStatus =
   | "refunded"
   | "expired";
 
-export type AgentRole = "owner" | "admin" | "agent";
+export type AgentRole = "owner" | "admin" | "agent" | "kasir" | "teknisi";
 
 export type AgentStatus = "online" | "offline" | "busy";
 
@@ -491,6 +491,9 @@ export interface AgentPerformance {
   conversations: number;
   closed: number;
   revenue: number;
+  /** 28 Okt 2026: metrik booking service iKiko (bukan omzet produk). */
+  bookings?: number;
+  kupon?: number;
 }
 
 export interface ReportSummary {

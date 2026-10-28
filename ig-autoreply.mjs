@@ -693,6 +693,20 @@ function sendIg(recipientId, text) {
     .catch((e) => ({ ok: false, error: String(e).slice(0, 200) }));
 }
 
+/* 28 Okt 2026 (perintah Kapten): bubble "sedang mengetik" di DM IG.
+ *  Meta sender_action typing_on/off — best-effort, jangan gagalkan alur. */
+function sendIgAction(recipientId, senderAction) {
+  if (!IG_TOKEN) return Promise.resolve({ ok: false });
+  return fetch(`${IG_API}/me/messages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ recipient: { id: recipientId }, sender_action: senderAction, access_token: IG_TOKEN }),
+    signal: AbortSignal.timeout(10000),
+  })
+    .then((r) => ({ ok: r.ok }))
+    .catch(() => ({ ok: false }));
+}
+
 function putRow(inMsg, { draft = "", status, error = "" }) {
   db.prepare(`INSERT OR REPLACE INTO ig_autoreply
     (id,conversation_id,in_message_id,customer,incoming,draft,status,error,model,mode,created_at,handled_at)
@@ -955,7 +969,12 @@ async function cycle() {
     const media = salesRedirect ? { parts: [], notes: [] } : await buildMediaParts(cand.media_path, cand.media_mime, cand.msg_kind);
     if (media.parts.length) log(`   media: ${media.parts.length} lampiran dikirim ke model`);
     if (salesRedirect) log(`   beli produk/aksesoris -> lempar ke admin penjualan`);
-    const res = salesRedirect ? { ok: true, text: salesRedirect } : await callModel(buildSystemPrompt(cand.customer_name, prices, knowledge), media.parts, media.notes, histRoles, String(cand.body || ""));
+    const res = salesRedirect ? { ok: true, text: salesRedirect } : await (async () => {
+      // 28 Okt 2026 (perintah Kapten): tampilkan "sedang mengetik" selama iKiko
+      // menganalisa — customer tidak dibalas terlalu instan.
+      void sendIgAction(String(cand.customer_wa || ""), "typing_on");
+      return callModel(buildSystemPrompt(cand.customer_name, prices, knowledge), media.parts, media.notes, histRoles, String(cand.body || ""));
+    })();
     done++;
 
     if (!res.ok) { putRow(cand, { status: "error", error: res.error }); log(`   ERR AI: ${res.error}`); continue; }
@@ -980,7 +999,12 @@ async function cycle() {
       continue;
     }
 
-    const sent = await sendIg(String(cand.customer_wa || ""), draft);
+    const sent = await (async () => {
+      // Jeda berpikir natural + matikan indikator mengetik sebelum kirim.
+      await new Promise((r) => setTimeout(r, 2500 + Math.floor(Math.random() * 2000)));
+      void sendIgAction(String(cand.customer_wa || ""), "typing_off");
+      return sendIg(String(cand.customer_wa || ""), draft);
+    })();
     if (sent.ok) {
       const ts = nowIso();
       const mid = `msg_igauto_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;

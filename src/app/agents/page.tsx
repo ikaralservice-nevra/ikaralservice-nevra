@@ -34,6 +34,8 @@ const roleMeta: Record<AgentRole, { label: string; variant: "default" | "info" |
   owner: { label: "Owner", variant: "default" },
   admin: { label: "Admin", variant: "info" },
   agent: { label: "Agent", variant: "purple" },
+  kasir: { label: "Kasir", variant: "info" },
+  teknisi: { label: "Teknisi", variant: "purple" },
 };
 
 export default function AgentsPage() {
@@ -251,6 +253,8 @@ export default function AgentsPage() {
               <Label>Role</Label>
               <Select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value as AgentRole })}>
                 <option value="agent">Agent</option>
+                <option value="kasir">Kasir (hanya lihat)</option>
+                <option value="teknisi">Teknisi (hanya lihat)</option>
                 <option value="admin">Admin</option>
                 <option value="owner">Owner</option>
               </Select>
