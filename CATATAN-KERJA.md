@@ -181,3 +181,55 @@ Pusat penjualan & layanan **iKARAL** via **WhatsApp + DM Instagram** dengan AI a
   - Uji harness (mock IG API + DB produksi disalin, jendela dipercepat 3–6 dtk): FU terkirim +4 dtk, reset +9 dtk, lalu inbound baru -> agent balas sebagai percakapan BARU ✅. Produksi: restart HANYA `marketing-ig-autoreply`; WA tidak disentuh.
 - **Catatan risiko:** follow-up 30–47 dtk = agresif; dibatasi 1x, hanya jam buka, skip handoff/komplain. Meta bisa membatasi bila berlebihan — pantau.
 - Backup: `/root/backup-marketing-xiaomi-fallback-20261005-1333`, `/root/backup-marketing-followup-20261005-1335`.
+
+---
+
+## 16. GALERI MASTER BARANG POS + IMAGE-TO-CATALOG (28 Okt 2026)
+
+Perintah Kapten: fokus Galeri. Excel `MASTER-DATA-BARANG-POS-2026-10-26.xlsx`
+(10.703 baris, 2 cabang) menjadi sumber nama & harga; foto galeri dianalisis
+AI, dicocokkan ke master, lalu masuk Produk/Katalog. Harga Palu & Tondano
+disimpan terpisah; setup harga jual punya pilihan cabang.
+
+### Yang dibangun
+- Tabel `master_items` (10.703 baris; 5.309 nama unik) + `product_branch_prices`.
+- Tab **Dokumen** di Galeri sekarang menampilkan **Master Barang POS**:
+  import Excel, statistik per cabang, pencarian, tabel harga Palu/Tondano.
+- Pipeline `Image-to-Catalog`: `/api/gallery/auto-name` →
+  vision OpenAI `gpt-4o` → cocokkan master (kode/barcode/nama fuzzy) →
+  nama+ kategori + harga + deskripsi → publish ke `products`.
+- Bila tidak ada di master: web search OpenAI → status `web` / perlu review;
+  **tidak auto-publish**.
+- Ambang auto-publish: exact code/barcode atau skor nama ≥0.9. Skor 0.52–0.9
+  disimpan sebagai `siap` untuk direview Kapten.
+- Bulk price: pilihan cabang **Palu / Tondano**; hanya harga cabang terpilih
+  yang diubah. Harga default katalog hanya berubah bila cabang = default
+  (`settings.default_price_branch`, default Palu).
+- Foto baru tetap WebP + watermark; data base64 di SQLite (batas praktis
+  ±250 foto/batch, ±15 MB).
+
+### Bukti uji (28 Okt 2026)
+- Import Excel: 10.703 baris, 0 gagal, 2.192 detik.
+- Foto baterai iPhone 11 Pro: cocok master skor 0.89, publish membuat produk
+  `BATTSYXBTI11P-PL`, harga Palu Rp277.200 / Tondano Rp246.960, deskripsi AI.
+- Foto OPPO A5: cocok master skor 0.63 → status review (tidak auto-publish).
+- Foto headset PAPADA: tidak ada di master → web search → status `web` review.
+- Bulk price cabang Tondano mengubah harga cabang saja; Palu tetap.
+- Data uji (produk/foto/user QA) sudah dihapus. `master_items` tetap.
+
+### Catatan penting
+- **Agent Nevra masih membaca katalog dari `produk.ikaral.id`**, bukan tabel
+  `master_items`/`products` marketing. Pipeline ini mengisi katalog lokal
+  marketing; untuk membuat Nevra memakai master baru, sumber katalog agent
+  harus diubah/disinkronkan (tahap terpisah, risiko tinggi).
+- `xlsx` + `typescript` ditambahkan ke dependency. Build wajib
+  `NODE_ENV` tidak memaksa omit dev saat install TypeScript.
+- nginx marketing sudah longgar (timeout 3600s). Upload 250 foto masih
+  memakan memori karena base64; pertimbangkan file storage bila volume naik.
+
+### Backup & rollback
+- `/root/backups/marketing-gallery-master-20261028-1430/`
+  (`ikaral.db.pre`, `src-pre.tar.gz`, `env.pre`).
+- Rollback: stop 4 service → restore `ikaral.db.pre` + `src-pre.tar.gz` →
+  `npm run build` → start 4 service. Atau hapus tabel baru + kolom galeri
+  bila hanya ingin membatalkan fitur.

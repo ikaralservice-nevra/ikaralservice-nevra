@@ -1,4 +1,5 @@
 import { ensureSchema, seedAiProvidersIfEmpty, seedSettingsIfEmpty, seedUsersIfEmpty } from "./db";
+import { startGalleryWorker } from "./gallery-worker";
 
 // 21 Agu 2026: seedDatabase() & seedAiAgentsIfEmpty() DIHAPUS dari initDb —
 // data contoh (produk skincare demo, customer dummy, agent demo) TIDAK boleh
@@ -12,4 +13,6 @@ export function initDb() {
   seedSettingsIfEmpty();
   seedUsersIfEmpty();
   initialized = true;
+  // 28 Okt 2026 — Fase B: worker galeri otomatis (foto baru → AI → katalog).
+  startGalleryWorker();
 }

@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
 import { initDb } from "@/lib/init";
-import { getDb, nowIso } from "@/lib/db";
+import { getDb, nowIso, logProductHistory } from "@/lib/db";
 import { mapProduct } from "@/lib/mappers";
 import { normalizeProductName } from "@/lib/utils";
 import type { Product } from "@/lib/types";
@@ -74,6 +74,13 @@ export async function POST(req: NextRequest) {
     `INSERT INTO products (id, sku, name, description, price, cost, brand, stock, category, active, image, sold, selling_points, unit, created_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
   ).run(id, sku, name, description, price, cost, brand, stock, category, active ? 1 : 0, image, sellingPoints, unit, createdAt);
+
+  logProductHistory([
+    { productId: id, field: "created", newValue: name, source: "manual", actor: __auth.userId },
+    { productId: id, field: "cost", oldValue: 0, newValue: cost, source: "manual", actor: __auth.userId },
+    { productId: id, field: "price", oldValue: 0, newValue: price, source: "manual", actor: __auth.userId },
+    { productId: id, field: "stock", oldValue: 0, newValue: stock, source: "manual", actor: __auth.userId },
+  ]);
 
   const row = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id) as Record<string, unknown>;
   return NextResponse.json({ product: mapProduct(row) });

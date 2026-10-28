@@ -18,6 +18,8 @@ import {
   Loader2,
   FileText,
   Images,
+  Eye,
+  EyeOff,
 } from "lucide-react";
 import { api } from "@/lib/api";
 import { formatRupiah, formatNumber, cn } from "@/lib/utils";
@@ -143,6 +145,24 @@ function fileToPicked(file: File): Promise<PickedImage> {
   });
 }
 
+const FIELD_LABELS: Record<string, string> = {
+  created: "Dibuat",
+  deleted: "Dihapus",
+  name: "Nama",
+  cost: "Harga Modal",
+  price: "Harga Jual",
+  stock: "Stok",
+  publish: "Publish Galeri",
+  import_master: "Import Master",
+  master_import_update: "Update Import Master",
+};
+
+function fieldLabel(field: string): string {
+  if (FIELD_LABELS[field]) return FIELD_LABELS[field];
+  if (field.startsWith("price:")) return `Harga Jual ${field.slice(6)}`;
+  return field;
+}
+
 export default function ProductsPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
@@ -154,6 +174,13 @@ export default function ProductsPage() {
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [detail, setDetail] = useState<Product | null>(null);
+  // 28 Okt 2026 — icon mata: harga modal + histori (owner/admin saja)
+  const [costs, setCosts] = useState<Record<string, number>>({});
+  const [showCost, setShowCost] = useState(true);
+  const [canSeeCost, setCanSeeCost] = useState(true);
+  const [detailExtra, setDetailExtra] = useState<
+    Awaited<ReturnType<typeof api.productHistory>> | null
+  >(null);
 
   const [form, setForm] = useState<FormState>(emptyForm);
   const [images, setImages] = useState<PickedImage[]>([]);
@@ -175,17 +202,49 @@ export default function ProductsPage() {
   const [priceScope, setPriceScope] = useState("all");
   const [priceScopeVal, setPriceScopeVal] = useState("");
   const [priceMargin, setPriceMargin] = useState("");
+  const [priceBranch, setPriceBranch] = useState("Palu");
   const [savingPrice, setSavingPrice] = useState(false);
 
   const cameraRef = useRef<HTMLInputElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const { toast } = useToast();
 
+  const costOf = (p: Product): number => Number(p.cost ?? costs[p.id] ?? 0);
+
   const load = useCallback(async () => {
     const res = await api.products({ q, category });
     setProducts(res.products);
     setCategories(res.categories ?? []);
+    // Harga modal diambil terpisah (endpoint khusus owner/admin).
+    try {
+      const c = await api.productCosts();
+      setCosts(c.costs);
+      setCanSeeCost(true);
+    } catch {
+      setCosts({});
+      setCanSeeCost(false);
+    }
   }, [q, category]);
+
+  // Panel icon mata: harga cabang + supplier + histori.
+  useEffect(() => {
+    if (!detail) {
+      setDetailExtra(null);
+      return;
+    }
+    let alive = true;
+    api
+      .productHistory({ productId: detail.id })
+      .then((r) => {
+        if (alive) setDetailExtra(r);
+      })
+      .catch(() => {
+        if (alive) setDetailExtra({ history: [], branchPrices: {}, supplier: "", master: null });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [detail]);
 
   useEffect(() => {
     load().finally(() => setLoading(false));
@@ -210,7 +269,7 @@ export default function ProductsPage() {
       name: p.name,
       sku: p.sku,
       price: String(p.price),
-      cost: String(p.cost ?? 0),
+      cost: String(costOf(p)),
       brand: p.brand ?? "",
       stock: String(p.stock),
       category: p.category,
@@ -464,6 +523,7 @@ export default function ProductsPage() {
     setPriceScope("all");
     setPriceScopeVal("");
     setPriceMargin("");
+    setPriceBranch("Palu");
     setPriceOpen(true);
   };
 
@@ -483,13 +543,13 @@ export default function ProductsPage() {
     }
     setSavingPrice(true);
     try {
-      const res = await api.bulkPriceUpdate({ margin, scope: { type: priceScope, value: priceScopeVal || undefined } });
+      const res = await api.bulkPriceUpdate({ margin, scope: { type: priceScope, value: priceScopeVal || undefined }, branch: priceBranch });
       setPriceOpen(false);
       await load();
       const contoh = Math.round(100000 * (1 + margin / 100)).toLocaleString("id-ID");
       toast({
         title: "Harga jual diperbarui",
-        description: `${res.updated} barang diubah. Contoh: modal 100.000, margin ${margin}% → harga jual ${contoh}.`,
+        description: `${res.updated} barang diubah (${res.branch || "semua cabang"}). Contoh: modal 100.000, margin ${margin}% → harga jual ${contoh}.`,
       });
     } catch (e) {
       toast({ title: "Gagal ubah harga", description: (e as Error).message, variant: "error" });
@@ -499,7 +559,7 @@ export default function ProductsPage() {
   };
 
   const marginPct = (p: Product): number | null => {
-    const cost = Number(p.cost ?? 0);
+    const cost = costOf(p);
     const price = Number(p.price ?? 0);
     if (!cost || !price || price <= 0) return null;
     return ((price - cost) / price) * 100;
@@ -589,7 +649,21 @@ export default function ProductsPage() {
                   <th className="px-3 py-2.5">Nama Barang</th>
                   <th className="px-3 py-2.5">Merk</th>
                   <th className="px-3 py-2.5">Kategori</th>
-                  <th className="px-3 py-2.5 text-right">Harga Modal</th>
+                  <th className="px-3 py-2.5 text-right">
+                    <span className="inline-flex items-center gap-1">
+                      Harga Modal
+                      {canSeeCost && (
+                        <button
+                          type="button"
+                          title={showCost ? "Sembunyikan harga modal" : "Tampilkan harga modal"}
+                          onClick={() => setShowCost((v) => !v)}
+                          className="rounded p-0.5 text-text-muted hover:text-text"
+                        >
+                          {showCost ? <Eye className="h-3.5 w-3.5" /> : <EyeOff className="h-3.5 w-3.5" />}
+                        </button>
+                      )}
+                    </span>
+                  </th>
                   <th className="px-3 py-2.5 text-right">Margin %</th>
                   <th className="px-3 py-2.5 text-right">Harga Jual</th>
                   <th className="px-3 py-2.5 text-center">Stok</th>
@@ -622,7 +696,7 @@ export default function ProductsPage() {
                       <td className="px-3 py-2 text-text-muted">{p.brand || "-"}</td>
                       <td className="px-3 py-2 text-text-muted">{p.category}</td>
                       <td className="px-3 py-2 text-right text-text-muted">
-                        {Number(p.cost ?? 0) > 0 ? formatRupiah(Number(p.cost)) : "-"}
+                        {!canSeeCost ? "-" : !showCost ? "•••" : costOf(p) > 0 ? formatRupiah(costOf(p)) : "-"}
                       </td>
                       <td className="px-3 py-2 text-right">
                         {m !== null ? (
@@ -653,6 +727,9 @@ export default function ProductsPage() {
                       </td>
                       <td className="px-3 py-2">
                         <div className="flex items-center justify-end gap-1">
+                          <Button variant="ghost" size="sm" title="Modal, harga cabang & histori (icon mata)" onClick={() => setDetail(p)}>
+                            <Eye className="h-4 w-4" />
+                          </Button>
                           <Button variant="ghost" size="sm" title="Cari gambar dari AI (nama → gambar)" onClick={() => openScanSearch(p)}>
                             <ScanSearch className="h-4 w-4" />
                           </Button>
@@ -1004,6 +1081,60 @@ export default function ProductsPage() {
                 <p className="whitespace-pre-line text-sm text-text">{detail.sellingPoints}</p>
               </div>
             )}
+
+            {/* 28 Okt 2026 — icon mata: harga per cabang + supplier */}
+            <div className="rounded-[8px] border border-border p-3">
+              <p className="mb-2 text-xs text-text-muted">Harga per Cabang</p>
+              <div className="grid grid-cols-2 gap-2 text-sm">
+                {["Palu", "Tondano"].map((b) => {
+                  const bp = detailExtra?.branchPrices?.[b];
+                  return (
+                    <div key={b} className="rounded-[6px] bg-surface-2 p-2">
+                      <p className="text-xs text-text-muted">{b}</p>
+                      <p className="font-medium text-text">{bp ? formatRupiah(bp.price) : "-"}</p>
+                      <p className="text-xs text-text-muted">
+                        stok {bp ? formatNumber(bp.stock) : "-"}
+                        {canSeeCost && bp && typeof bp.cost === "number" && bp.cost > 0
+                          ? ` · modal ${formatRupiah(bp.cost)}`
+                          : ""}
+                      </p>
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="mt-2 text-xs text-text-muted">
+                Supplier: <span className="text-text">{detailExtra?.supplier || "-"}</span>
+              </p>
+            </div>
+
+            {/* 28 Okt 2026 — icon mata: histori perubahan */}
+            <div className="rounded-[8px] border border-border p-3">
+              <p className="mb-2 text-xs text-text-muted">Histori Perubahan</p>
+              <div className="max-h-56 space-y-1.5 overflow-auto">
+                {(detailExtra?.history ?? []).length === 0 && (
+                  <p className="text-xs text-text-muted">Belum ada perubahan tercatat.</p>
+                )}
+                {(detailExtra?.history ?? []).map((h) => (
+                  <div
+                    key={h.id}
+                    className="flex items-start justify-between gap-2 rounded-[6px] bg-surface-2 px-2 py-1.5 text-xs"
+                  >
+                    <div>
+                      <span className="font-medium text-text">{fieldLabel(h.field)}</span>
+                      <span className="text-text-muted">
+                        : {h.old_value ?? "—"} → {h.new_value ?? "—"}
+                      </span>
+                      <p className="text-[10px] text-text-muted">
+                        {h.source} · {h.actor}
+                      </p>
+                    </div>
+                    <span className="whitespace-nowrap text-[10px] text-text-muted">
+                      {new Date(h.created_at).toLocaleString("id-ID")}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         )}
       </Modal>
@@ -1097,6 +1228,16 @@ export default function ProductsPage() {
         }
       >
         <div className="space-y-4">
+          <div>
+            <Label>Cabang Harga</Label>
+            <Select value={priceBranch} onChange={(e) => setPriceBranch(e.target.value)}>
+              <option value="Palu">Palu</option>
+              <option value="Tondano">Tondano</option>
+            </Select>
+            <p className="mt-1 text-xs text-text-muted">
+              Modal & harga jual yang diubah adalah milik cabang ini. Harga cabang lain tidak tersentuh.
+            </p>
+          </div>
           <div>
             <Label>Berdasarkan</Label>
             <Select value={priceScope} onChange={(e) => { setPriceScope(e.target.value); setPriceScopeVal(""); }}>

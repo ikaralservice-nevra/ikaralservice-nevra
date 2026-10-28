@@ -95,14 +95,37 @@ export async function PATCH(
   if (!__auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const db = getDb();
   const { id } = await params;
-  const body = (await req.json().catch(() => null)) as { productId?: string } | null;
+  const body = (await req.json().catch(() => null)) as
+    | { productId?: string; aiName?: string; aiBrand?: string; aiCategory?: string; reviewStatus?: string }
+    | null;
 
   const row = db.prepare(`SELECT * FROM gallery WHERE id = ?`).get(id) as
     | Record<string, unknown>
     | undefined;
   if (!row) return NextResponse.json({ error: "Foto tidak ditemukan" }, { status: 404 });
 
+  // 28 Okt 2026 — koreksi nama hasil AI sebelum publish.
+  if (body?.aiName !== undefined || body?.aiBrand !== undefined || body?.aiCategory !== undefined || body?.reviewStatus !== undefined) {
+    db.prepare(
+      `UPDATE gallery SET
+         ai_name = COALESCE(?, ai_name),
+         ai_brand = COALESCE(?, ai_brand),
+         ai_category = COALESCE(?, ai_category),
+         review_status = COALESCE(?, review_status)
+       WHERE id = ?`
+    ).run(
+      body.aiName?.trim() ?? null,
+      body.aiBrand?.trim() ?? null,
+      body.aiCategory?.trim() ?? null,
+      body.reviewStatus?.trim() ?? null,
+      id
+    );
+  }
+
   const productId = body?.productId?.trim();
+  if (!productId && (body?.aiName !== undefined || body?.aiBrand !== undefined || body?.aiCategory !== undefined || body?.reviewStatus !== undefined)) {
+    return NextResponse.json({ ok: true });
+  }
   if (!productId) {
     return NextResponse.json({ error: "productId wajib diisi" }, { status: 400 });
   }

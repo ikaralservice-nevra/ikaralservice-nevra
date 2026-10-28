@@ -24,6 +24,10 @@ const crypto = require("node:crypto");
 
 const BOT_TOKEN = process.env.BOT_TOKEN || "";
 const ADMIN_CHAT_ID = String(process.env.ADMIN_CHAT_ID || "");
+// ── 28 Okt 2026 (perintah Kapten): alert ganda — bot istri (@my_ikiko_bot) ──
+const WIFE_BOT_TOKEN = String(process.env.WIFE_BOT_TOKEN || "");
+const API2 = WIFE_BOT_TOKEN ? `https://api.telegram.org/bot${WIFE_BOT_TOKEN}` : "";
+let wifeChatId = ""; // diisi runtime: env WIFE_CHAT_ID atau state (setelah istri /start)
 const APP_DIR = process.env.APP_DIR || "/opt/marketing-ikaral";
 const DB_PATH = path.join(APP_DIR, ".data", "ikaral.db");
 const STATE_FILE = path.join(__dirname, ".bot-state.json");
@@ -93,6 +97,32 @@ async function sendMsgRet(chatId, text) {
     const r = await tg("sendMessage", { chat_id: chatId, text, parse_mode: "HTML" });
     return r?.ok ? String(r.result?.message_id ?? "") : "";
   } catch (e) { log("send gagal:", e.message); return ""; }
+}
+
+// ── 28 Okt 2026: pengiriman ke bot istri (best-effort) ────────────────────
+async function tgW(method, payload) {
+  const res = await fetch(`${API2}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return res.json().catch(() => null);
+}
+
+/** Kirim pesan ke istri (jika bot + chat id sudah siap). */
+async function sendWife(text) {
+  if (!API2 || !wifeChatId) return false;
+  try {
+    const r = await tgW("sendMessage", { chat_id: wifeChatId, text, parse_mode: "HTML" });
+    return r?.ok === true;
+  } catch (e) { log("send (wife) gagal:", e.message); return false; }
+}
+
+/** Kirim alert ke Kapten + istri. Return ok = status kirim ke Kapten. */
+async function broadcast(text) {
+  const ok = await sendMsg(ADMIN_CHAT_ID, text);
+  await sendWife(text);
+  return ok;
 }
 
 /** Kunci HMAC aplikasi (SECRET_GEN) — untuk menandatangani token sesi internal. */
@@ -195,6 +225,7 @@ async function pollIgInbox() {
       const bodyTxt = String(r.body || "").trim() || kindTxt || "[Media]";
       const text = `\u{1F4F8} <b>IG DM</b> \u00b7 dari <b>${String(r.cust)}</b>\n\u{1F4AC} ${bodyTxt.slice(0, 300)}\n\u{1F550} ${String(r.created_at)}\n\n\u21A9\uFE0F <i>Balas pesan ini untuk membalas ke IG, atau /balas ${r.cid} &lt;teks&gt;</i>`;
       const mid = await sendMsgRet(ADMIN_CHAT_ID, text);
+      await sendWife(text);
       mapTgToConvo(mid, String(r.cid));
       log("IG DM notif:", String(r.cid), "@" + String(r.cust), "→ tg", mid || "(gagal)");
     }
@@ -218,6 +249,7 @@ async function pollIgHandoff() {
       const draftLine = String(r.draft || "").trim() ? `\n\u{1F916} <i>Usulan AI:</i> ${String(r.draft).slice(0, 300)}` : "";
       const text = `\u26A0\uFE0F <b>AI RAGU \u2014 butuh manusia</b>\n\u{1F464} ${String(r.customer)}\n\u{1F4AC} ${String(r.incoming || "").slice(0, 200)}${draftLine}\n\u{1F4DD} ${String(r.error || "").slice(0, 120)}\n\n\u21A9\uFE0F <i>Balas pesan ini untuk membalas ke pelanggan.</i>`;
       const mid = await sendMsgRet(ADMIN_CHAT_ID, text);
+      await sendWife(text);
       mapTgToConvo(mid, String(r.cid));
       log("AI ragu notif:", String(r.cid), "→ tg", mid || "(gagal)");
     }
@@ -242,6 +274,14 @@ function nowWita() {
 }
 
 // ── Tipe event yang DIKIRIM ke Telegram (29 Agu 2026, arahan Kapten) ──
+// ── 28 Okt 2026 (perintah Kapten): alert yang HANYA untuk Kapten ──
+// (keamanan & intel anti-jebakan; istri TIDAK menerima ini sampai Kapten memutuskan)
+const CAPTAIN_ONLY_TYPES = new Set([
+  "login_fail",
+  "spam_attempt",
+  "command_attempt",
+]);
+
 const IMPORTANT_TYPES = new Set([
   "login_fail",
   "handoff",
@@ -406,12 +446,14 @@ async function pollEvents() {
         if (ci.label) chanLine = `\n🔖 ${ci.label}`;
       }
       const text = `${icon} <b>${stripLeadingEmoji(String(r.title))}</b>\n${String(r.detail || "")}${cabangLine}${chanLine}\n🕐 ${String(r.created_at)}`;
-      const ok = await sendMsg(ADMIN_CHAT_ID, text);
+      const ok = CAPTAIN_ONLY_TYPES.has(String(r.type))
+        ? await sendMsg(ADMIN_CHAT_ID, text)
+        : await broadcast(text);
       db.prepare(`UPDATE monitor_events SET sent_at = ? WHERE id = ?`).run(
         ok ? new Date().toISOString() : new Date(Date.now() - 60 * 1000).toISOString(),
         String(r.id)
       );
-      if (ok) log("event terkirim:", String(r.type));
+      if (ok) log("event terkirim:", String(r.type), CAPTAIN_ONLY_TYPES.has(String(r.type)) ? "(kapten saja)" : "(kapten+istri)");
     }
   } finally { db.close(); }
 }
@@ -584,9 +626,59 @@ async function pollUpdates() {
   } catch (e) { log("getUpdates err:", e.message); }
 }
 
+// ── 28 Okt 2026: polling bot istri — daftar chat id saat /start ───────────
+async function pollUpdatesWife() {
+  if (!API2) return;
+  const st = state();
+  const offset = st.wifeOffset ?? 0;
+  try {
+    const res = await fetch(`${API2}/getUpdates?timeout=25&offset=${offset}`);
+    const j = await res.json().catch(() => null);
+    if (!j?.ok || !Array.isArray(j.result)) return;
+    for (const u of j.result) {
+      st.wifeOffset = Math.max(st.wifeOffset ?? 0, u.update_id + 1);
+      log("wife-bot update:", String(u.update_id), "| jenis:", Object.keys(u).filter((k) => k !== "update_id").join(","));
+      // Bot dimasukkan ke grup → keluar otomatis (alert istri khusus DM pribadi).
+      const mcm = u.my_chat_member;
+      if (mcm && mcm.chat && String(mcm.chat.type) !== "private" && mcm.new_chat_member?.status === "member") {
+        await tgW("leaveChat", { chat_id: mcm.chat.id });
+        await sendMsg(ADMIN_CHAT_ID, `⚠️ @my_ikiko_bot dimasukkan ke grup "${String(mcm.chat.title || "")}" dan otomatis keluar. Alert istri hanya lewat DM pribadi.`);
+        continue;
+      }
+      const msg = u.message || u.edited_message;
+      if (!msg) continue;
+      const chatId = String(msg.chat?.id ?? "");
+      const text = String(msg.text ?? "").trim();
+      const isPrivate = String(msg.chat?.type) === "private";
+      log("wife-bot pesan:", chatId, "| private:", isPrivate, "| teks:", JSON.stringify(text.slice(0, 40)));
+      if (chatId === wifeChatId) {
+        if (text.startsWith("/start") || !text) await sendWife("✅ <b>Alert iKARAL aktif.</b>\nAnda menerima notifikasi percakapan, transaksi, service & komplain pelanggan marketing.ikaral.id.");
+        else await sendWife("📨 Bot ini khusus menerima alert otomatis iKARAL. Untuk membalas pelanggan, hubungi Kapten.");
+      } else if (!wifeChatId && isPrivate) {
+        // Terima /start ATAU pesan apa pun (istri sering mengetik alih-alih menekan START).
+        wifeChatId = chatId;
+        saveState({ wifeChatId: chatId });
+        const nama = `${String(msg.from?.first_name || "")} ${String(msg.from?.last_name || "")}`.trim() || "(tanpa nama)";
+        await sendWife("✅ <b>Alert iKARAL aktif.</b>\nAnda menerima notifikasi percakapan, transaksi, service & komplain pelanggan marketing.ikaral.id.");
+        await sendMsg(ADMIN_CHAT_ID, `👩 <b>Alert istri TERDAFTAR</b>\nChat ID: <code>${chatId}</code>\nNama: ${nama}\nBila ini BUKAN istri Kapten, segera laporkan ke King untuk reset.`);
+        log("istri terdaftar:", chatId, nama);
+      } else if (!wifeChatId && !isPrivate) {
+        await tgW("sendMessage", { chat_id: chatId, text: "🚫 Alert istri khusus chat pribadi (DM). Buka @my_ikiko_bot di DM lalu kirim pesan apa pun." });
+      } else {
+        await tgW("sendMessage", { chat_id: chatId, text: "🚫 Bot ini khusus internal iKARAL." });
+      }
+    }
+    saveState({ wifeOffset: st.wifeOffset });
+  } catch (e) { log("getUpdates(wife) err:", e.message); }
+}
+
 async function main() {
-  log("Bot monitoring START — admin:", ADMIN_CHAT_ID, "| db:", DB_PATH);
-  await sendMsg(ADMIN_CHAT_ID, "🤖 <b>Bot monitoring marketing.ikaral.id AKTIF</b>\nLaporan kini per NOMOR & CABANG. Perintah: /status, /laporan");
+  wifeChatId = String(process.env.WIFE_CHAT_ID || state().wifeChatId || "");
+  log("Bot monitoring START — admin:", ADMIN_CHAT_ID, "| istri:", wifeChatId || "(belum /start)", "| db:", DB_PATH);
+  const wifeLine = wifeChatId
+    ? `\n👩 Alert istri: AKTIF (chat <code>${wifeChatId}</code>)`
+    : "\n👩 Alert istri: menunggu /start di @my_ikiko_bot";
+  await sendMsg(ADMIN_CHAT_ID, "🤖 <b>Bot monitoring marketing.ikaral.id AKTIF</b>\nLaporan kini per NOMOR & CABANG. Perintah: /status, /laporan" + wifeLine);
   setInterval(pollEvents, 20000);
   setInterval(checkDeviceDown, 60000);
   setInterval(dailyReport, 60000);
@@ -599,7 +691,9 @@ async function main() {
   weeklyReport().catch(() => {});
   pollIgInbox().catch(() => {});
   pollIgHandoff().catch(() => {});
+  pollUpdatesWife().catch(() => {});
   (async function loop() { while (true) { await pollUpdates(); } })();
+  (async function loopWife() { while (true) { await pollUpdatesWife(); } })();
 }
 
 if (require.main === module) {

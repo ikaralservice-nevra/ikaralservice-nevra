@@ -90,6 +90,17 @@ function mapGalleryRow(r: Record<string, unknown>): GalleryPhoto {
     fileName: String(r.file_name ?? ""),
     filePath: String(r.file_path ?? ""),
     createdAt: String(r.created_at ?? ""),
+    aiName: String(r.ai_name ?? ""),
+    aiBrand: String(r.ai_brand ?? ""),
+    aiCategory: String(r.ai_category ?? ""),
+    aiKeyText: String(r.ai_key_text ?? ""),
+    aiConfidence: Number(r.ai_confidence ?? 0),
+    aiModel: String(r.ai_model ?? ""),
+    aiSource: String(r.ai_source ?? ""),
+    reviewStatus: String(r.review_status ?? ""),
+    masterItemId: String(r.master_item_id ?? ""),
+    masterScore: Number(r.master_score ?? 0),
+    masterBranch: String(r.master_branch ?? ""),
   };
 }
 

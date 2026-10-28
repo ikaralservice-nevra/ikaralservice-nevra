@@ -79,6 +79,18 @@ export interface GalleryPhoto {
   /** Path relatif file di disk (utk video/audio/dokumen). */
   filePath: string;
   createdAt: string;
+  /** 28 Okt 2026 — hasil pipeline Master Barang. */
+  aiName?: string;
+  aiBrand?: string;
+  aiCategory?: string;
+  aiKeyText?: string;
+  aiConfidence?: number;
+  aiModel?: string;
+  aiSource?: string;
+  reviewStatus?: string;
+  masterItemId?: string;
+  masterScore?: number;
+  masterBranch?: string;
 }
 
 export interface Customer {

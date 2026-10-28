@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
 import { initDb } from "@/lib/init";
-import { getDb } from "@/lib/db";
+import { getDb, nowIso, logProductHistory } from "@/lib/db";
 import { mapProduct } from "@/lib/mappers";
 import { normalizeProductName } from "@/lib/utils";
 import type { Product } from "@/lib/types";
@@ -43,6 +43,21 @@ export async function PATCH(
     `UPDATE products SET name = ?, sku = ?, description = ?, price = ?, cost = ?, brand = ?, stock = ?, category = ?, selling_points = ?, unit = ?, active = ?, image = ? WHERE id = ?`
   ).run(name, sku, description, price, cost, brand, stock, category, sellingPoints, unit, active ? 1 : 0, image, id);
 
+  // Histori perubahan (icon mata): catat field yang berubah saja.
+  const diff: import("@/lib/db").HistoryEntryInput[] = [];
+  const cmp: [string, unknown, unknown][] = [
+    ["name", existing.name, name],
+    ["cost", Number(existing.cost ?? 0), Number(cost)],
+    ["price", Number(existing.price ?? 0), Number(price)],
+    ["stock", Number(existing.stock ?? 0), Number(stock)],
+  ];
+  for (const [field, before, after] of cmp) {
+    if (String(before) !== String(after)) {
+      diff.push({ productId: id, field, oldValue: before as string | number, newValue: after as string | number, source: "manual", actor: __auth.userId });
+    }
+  }
+  logProductHistory(diff);
+
   const row = db.prepare(`SELECT * FROM products WHERE id = ?`).get(id) as Record<string, unknown>;
   return NextResponse.json({ product: mapProduct(row) });
 }
@@ -57,10 +72,13 @@ export async function DELETE(
   const db = getDb();
   const { id } = await params;
 
-  const existing = db.prepare(`SELECT id FROM products WHERE id = ?`).get(id);
+  const existing = db.prepare(`SELECT id, name FROM products WHERE id = ?`).get(id);
   if (!existing) {
     return NextResponse.json({ error: "Produk tidak ditemukan" }, { status: 404 });
   }
   db.prepare(`DELETE FROM products WHERE id = ?`).run(id);
+  logProductHistory([
+    { productId: id, field: "deleted", oldValue: String((existing as { name?: string }).name ?? id), newValue: null, source: "manual", actor: __auth.userId },
+  ]);
   return NextResponse.json({ ok: true });
 }

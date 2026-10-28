@@ -798,6 +798,90 @@ export function ensureSchema() {
     CREATE INDEX IF NOT EXISTS idx_monitor_events_time
       ON monitor_events (created_at);
   `);
+
+  // 28 Okt 2026 — MASTER BARANG POS (Excel Kapten) + pipeline galeri.
+  // `master_items` menyimpan nama/kode/harga per cabang (Palu & Tondano).
+  // `product_branch_prices` menyimpan harga jual/modal per cabang untuk
+  // produk yang sudah tampil di katalog.
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS master_items (
+      id TEXT PRIMARY KEY,
+      kode_barang TEXT NOT NULL DEFAULT '',
+      nama TEXT NOT NULL,
+      kategori TEXT NOT NULL DEFAULT '',
+      supplier TEXT NOT NULL DEFAULT '',
+      harga_beli REAL NOT NULL DEFAULT 0,
+      margin REAL NOT NULL DEFAULT 0,
+      harga_jual REAL NOT NULL DEFAULT 0,
+      stok INTEGER NOT NULL DEFAULT 0,
+      stok_min INTEGER NOT NULL DEFAULT 0,
+      barcode TEXT NOT NULL DEFAULT '',
+      cabang TEXT NOT NULL DEFAULT '',
+      foto_url TEXT NOT NULL DEFAULT '',
+      source_created_at TEXT NOT NULL DEFAULT '',
+      source_updated_at TEXT NOT NULL DEFAULT '',
+      imported_at TEXT NOT NULL,
+      norm_name TEXT NOT NULL DEFAULT '',
+      name_key TEXT NOT NULL DEFAULT ''
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_master_kode_cabang ON master_items(kode_barang, cabang);
+    CREATE INDEX IF NOT EXISTS idx_master_norm ON master_items(norm_name);
+    CREATE INDEX IF NOT EXISTS idx_master_cabang ON master_items(cabang);
+
+    CREATE TABLE IF NOT EXISTS product_branch_prices (
+      product_id TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      branch TEXT NOT NULL,
+      cost REAL NOT NULL DEFAULT 0,
+      price REAL NOT NULL DEFAULT 0,
+      stock INTEGER NOT NULL DEFAULT 0,
+      margin REAL NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (product_id, branch)
+    );
+
+    CREATE TABLE IF NOT EXISTS product_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      product_id TEXT,
+      master_item_id TEXT,
+      field TEXT NOT NULL,
+      old_value TEXT,
+      new_value TEXT,
+      source TEXT NOT NULL DEFAULT 'manual',
+      actor TEXT NOT NULL DEFAULT 'system',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_product_history_product
+      ON product_history(product_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_product_history_master
+      ON product_history(master_item_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS price_surveys (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      master_item_id TEXT NOT NULL,
+      nama TEXT NOT NULL,
+      cabang TEXT NOT NULL,
+      harga_sekarang REAL NOT NULL DEFAULT 0,
+      harga_pasar REAL,
+      sumber TEXT NOT NULL DEFAULT '',
+      url TEXT NOT NULL DEFAULT '',
+      hasil_json TEXT NOT NULL DEFAULT '',
+      selisih_pct REAL,
+      status TEXT NOT NULL DEFAULT 'queued',
+      error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      processed_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_price_surveys_status
+      ON price_surveys(status, created_at);
+    CREATE INDEX IF NOT EXISTS idx_price_surveys_master
+      ON price_surveys(master_item_id);
+  `);
+  addColumnIfMissing(conn, "gallery", "master_item_id", "master_item_id TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "master_score", "master_score REAL NOT NULL DEFAULT 0");
+  addColumnIfMissing(conn, "gallery", "master_branch", "master_branch TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "ai_source", "ai_source TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(conn, "gallery", "published_at", "published_at TEXT");
+  addColumnIfMissing(conn, "settings", "default_price_branch", "default_price_branch TEXT NOT NULL DEFAULT 'Palu'");
 }
 
 function addColumnIfMissing(
@@ -814,6 +898,44 @@ function addColumnIfMissing(
 
 function id(prefix: string) {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * 28 Okt 2026 — HISTORI BARANG (perintah Kapten).
+ * Mencatat import master, perubahan modal/harga/stok, publish dari galeri,
+ * dan hasil survey harga. Dipakai panel "icon mata" di Master & Produk.
+ */
+export interface HistoryEntryInput {
+  productId?: string | null;
+  masterItemId?: string | null;
+  field: string;
+  oldValue?: string | number | null;
+  newValue?: string | number | null;
+  source?: string;
+  actor?: string;
+  createdAt?: string;
+}
+
+export function logProductHistory(entries: HistoryEntryInput[]) {
+  if (!entries.length) return;
+  const conn = getDb();
+  const ins = conn.prepare(
+    `INSERT INTO product_history
+       (product_id, master_item_id, field, old_value, new_value, source, actor, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  for (const e of entries) {
+    ins.run(
+      e.productId ?? null,
+      e.masterItemId ?? null,
+      e.field,
+      e.oldValue == null ? null : String(e.oldValue),
+      e.newValue == null ? null : String(e.newValue),
+      e.source ?? "manual",
+      e.actor ?? "system",
+      e.createdAt ?? nowIso()
+    );
+  }
 }
 
 /**
@@ -1169,6 +1291,7 @@ export function seedDatabase() {
     "IDR", "6281234567890", "Halo! 👋 Terima kasih sudah menghubungi iKARAL Skincare. Kak Kara siap membantu kamu 😊",
     "Midtrans", "admin", "Asia/Makassar", "id", 1, "https://api.ikaral.id/webhook", nowIso(-1, 9, 0)
   );
+
 
   conn.exec("COMMIT");
 }

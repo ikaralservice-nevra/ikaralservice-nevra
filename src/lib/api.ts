@@ -97,6 +97,47 @@ export const api = {
     request<{ costs: Record<string, number> }>(
       `/api/products/costs${query({ ids: ids?.join(",") })}`
     ),
+  productHistory: (params: { productId?: string; masterItemId?: string }) =>
+    request<{
+      history: {
+        id: number;
+        product_id: string | null;
+        master_item_id: string | null;
+        field: string;
+        old_value: string | null;
+        new_value: string | null;
+        source: string;
+        actor: string;
+        created_at: string;
+      }[];
+      branchPrices: Record<string, { cost?: number; price: number; stock: number }>;
+      supplier: string;
+      master: Record<string, unknown> | null;
+    }>(`/api/products/history${query(params)}`),
+  priceSurveyList: () =>
+    request<{
+      rows: {
+        id: number;
+        master_item_id: string;
+        nama: string;
+        cabang: string;
+        harga_sekarang: number;
+        harga_pasar: number | null;
+        sumber: string;
+        url: string;
+        selisih_pct: number | null;
+        status: string;
+        error: string;
+        created_at: string;
+        processed_at: string | null;
+      }[];
+      stats: Record<string, number>;
+    }>("/api/price-survey"),
+  priceSurveyAction: (payload: Record<string, unknown>) =>
+    request<Record<string, unknown>>("/api/price-survey", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   createProduct: (payload: Partial<Product>) =>
     request<{ product: Product }>("/api/products", {
       method: "POST",
@@ -149,8 +190,8 @@ export const api = {
       "/api/products/search-image",
       { method: "POST", body: JSON.stringify(payload) }
     ),
-  bulkPriceUpdate: (payload: { margin: number; scope: { type: string; value?: string } }) =>
-    request<{ updated: number; skipped: number; margin: number; totalAffected: number }>("/api/products/bulk-price", {
+  bulkPriceUpdate: (payload: { margin: number; scope: { type: string; value?: string }; branch?: string }) =>
+    request<{ updated: number; skipped: number; margin: number; branch: string | null; totalAffected: number }>("/api/products/bulk-price", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
@@ -205,6 +246,37 @@ export const api = {
         method: "PATCH",
         body: JSON.stringify({ productId }),
       }),
+  galleryUpdateAi: (id: string, payload: { aiName?: string; aiBrand?: string; aiCategory?: string; reviewStatus?: string }) =>
+    request<{ ok: true }>(`/api/gallery/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  galleryPublish: (id: string) =>
+    request<{ productId: string; productName: string; created: boolean }>("/api/gallery/publish", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+  galleryAutoName: (payload: { ids?: string[]; limit?: number; publish?: boolean }) =>
+    request<{ processed: number; published: number; results: { id: string; name: string; status: string; score: number; branch: string; productId?: string; error?: string }[] }>(
+      "/api/gallery/auto-name",
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  masterItems: (params: { q?: string; branch?: string; limit?: number } = {}) =>
+    request<{ rows: { id: string; kode_barang: string; nama: string; kategori: string; supplier: string; harga_beli: number; margin: number; harga_jual: number; stok: number; cabang: string; barcode: string }[]; total: number; branches: Record<string, number> }>(
+      `/api/master/items${query(params)}`
+    ),
+  masterImport: async (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch("/api/master/import", { method: "POST", body: form, cache: "no-store" });
+    const json = await res.json().catch(() => null);
+    if (!res.ok) throw new Error(json?.error || "Gagal impor master");
+    return json as { total: number; inserted: number; updated: number; skipped: number; branches: Record<string, number> };
+  },
+  branchPrices: (ids: string[]) =>
+    request<{ prices: Record<string, Record<string, { cost: number; price: number; stock: number }>> }>(
+      `/api/products/branch-prices${query({ ids: ids.join(",") })}`
+    ),
 
   // Orders
   orders: (params: { q?: string; status?: string; from?: string; to?: string; scope?: string } = {}) =>
