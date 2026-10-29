@@ -32,6 +32,9 @@ const IG_TOKEN = process.env.IG_ACCESS_TOKEN || process.env.IG_TOKEN || "";
 const IG_DEVICE_ID = process.env.IG_DEVICE_ID || "dev_ig_applepalu";
 const OUR_USERNAME = process.env.OUR_IG_USERNAME || "ikaral_appleservicepalu";
 const IG_API = process.env.IG_API || "https://graph.instagram.com/v21.0";
+// Jalur kirim pesan: token IG user-scoped → /me/messages;
+// token page FB → /{IG_USER_ID}/messages (multi-akun, 29 Okt 2026).
+const IG_MESSAGES_PATH = process.env.IG_MESSAGES_PATH || "/me/messages";
 const STORE = process.env.IG_STORE || "Palu";
 
 const CFG = {
@@ -206,6 +209,10 @@ function refreshConfig() {
     if (o.min_gap_sec) CFG.min_gap_sec = Number(o.min_gap_sec) || CFG.min_gap_sec;
     if (o.max_per_hour) CFG.max_per_hour = Number(o.max_per_hour) || CFG.max_per_hour;
     if (o.window_hours) CFG.window_hours = Number(o.window_hours) || CFG.window_hours;
+  // 29 Okt 2026 (multi-akun IG): izinkan instance memaksa mode draft/send
+  // lewat env (mis. rollout terkontrol akun baru) — menang atas nilai DB.
+  const force = String(process.env.AUTO_REPLY_FORCE_MODE || "").toLowerCase();
+  if (force === "send" || force === "draft") CFG.mode = force;
   } catch (e) {
     log("WARN baca konfigurasi mesin:", String(e).slice(0, 120));
   }
@@ -680,7 +687,7 @@ async function callModel(system, mediaParts = [], mediaNotes = [], history = [],
 
 function sendIg(recipientId, text) {
   if (!IG_TOKEN) return Promise.resolve({ ok: false, error: "IG token kosong" });
-  return fetch(`${IG_API}/me/messages`, {
+  return fetch(`${IG_API}${IG_MESSAGES_PATH}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ recipient: { id: recipientId }, message: { text }, access_token: IG_TOKEN }),
@@ -697,7 +704,7 @@ function sendIg(recipientId, text) {
  *  Meta sender_action typing_on/off — best-effort, jangan gagalkan alur. */
 function sendIgAction(recipientId, senderAction) {
   if (!IG_TOKEN) return Promise.resolve({ ok: false });
-  return fetch(`${IG_API}/me/messages`, {
+  return fetch(`${IG_API}${IG_MESSAGES_PATH}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ recipient: { id: recipientId }, sender_action: senderAction, access_token: IG_TOKEN }),
@@ -746,8 +753,9 @@ async function followUpPass() {
     LEFT JOIN devices d ON d.id=conv.device_id
     LEFT JOIN ig_followup f ON f.conversation_id=m.conversation_id
     WHERE m.direction='out' AND m.id LIKE 'msg_igauto_%' AND m.conversation_id LIKE 'igconv_%'
+      AND conv.device_id = ?
       AND m.created_at >= ?
-    ORDER BY m.created_at DESC LIMIT 30`).all(new Date(now - 6 * 3600_000).toISOString());
+    ORDER BY m.created_at DESC LIMIT 30`).all(IG_DEVICE_ID, new Date(now - 6 * 3600_000).toISOString());
 
   const seen = new Set();
   for (const r of rows) {
@@ -871,7 +879,7 @@ async function flushStaleDrafts() {
     if (flushed >= MAX_PER_CYCLE) break;
 
     const st = db.prepare(`SELECT cv.handoff, d.ai_paused FROM conversations cv
-        LEFT JOIN devices d ON d.id = cv.device_id WHERE cv.id = ?`).get(r.conversation_id);
+        LEFT JOIN devices d ON d.id = cv.device_id WHERE cv.id = ? AND cv.device_id = ?`).get(r.conversation_id, IG_DEVICE_ID);
     if (!st || Number(st.handoff) === 1 || Number(st.ai_paused) === 1) continue;
 
     const newerIn = db.prepare(`SELECT COUNT(*) c FROM messages
@@ -926,9 +934,10 @@ async function cycle() {
       JOIN customers c ON c.id = conv.customer_id
       LEFT JOIN devices d ON d.id = conv.device_id
       WHERE m.direction = 'in' AND m.conversation_id LIKE 'igconv_%'
+        AND conv.device_id = ?
         AND m.id NOT IN (SELECT in_message_id FROM ig_autoreply)
       ORDER BY m.created_at ASC, m.rowid ASC
-      LIMIT 20`).all();
+      LIMIT 20`).all(IG_DEVICE_ID);
 
   let done = 0;
   for (const cand of candidates) {

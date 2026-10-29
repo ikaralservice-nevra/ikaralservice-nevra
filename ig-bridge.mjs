@@ -20,8 +20,9 @@ import { fileURLToPath } from "node:url";
 const ROOT = process.env.IKARAL_APP_ROOT || path.dirname(fileURLToPath(import.meta.url));
 const DB_PATH = path.join(ROOT, ".data", "ikaral.db");
 const MEDIA_DIR = path.join(ROOT, ".data", "message-media");
-const STATE_FILE = path.join(ROOT, ".data", "ig-bridge-state.json");
-const DRAFT_LOG = path.join(ROOT, ".data", "ig-bridge.log");
+// Multi-akun (29 Okt 2026): file state/log per akun agar antar-instance tidak saling timpa.
+const STATE_FILE = process.env.IG_STATE_FILE || path.join(ROOT, ".data", "ig-bridge-state.json");
+const DRAFT_LOG = process.env.IG_LOG_FILE || path.join(ROOT, ".data", "ig-bridge.log");
 
 // Sumber token TUNGGAL: IG_ACCESS_TOKEN (.env). IG_TOKEN lama tetap didukung sebagai fallback.
 const IG_TOKEN = process.env.IG_ACCESS_TOKEN || process.env.IG_TOKEN || "";
@@ -31,7 +32,10 @@ const OUR_IG_USERNAME = process.env.OUR_IG_USERNAME || "ikaral_appleservicepalu"
 const IG_DEVICE_ID = process.env.IG_DEVICE_ID || "dev_ig_applepalu";
 const POLL_MS = Number(process.env.POLL_MS || 30000);
 const SEND = String(process.env.SEND || "false") === "true"; // dry-run default
-const BASE = "https://graph.instagram.com";
+const BASE = process.env.IG_BASE || "https://graph.instagram.com";
+// Jalur daftar percakapan: token IG user-scoped → /me/conversations;
+// token page FB → /{IG_USER_ID}/conversations (multi-akun, 29 Okt 2026).
+const IG_CONVERSATIONS_PATH = process.env.IG_CONVERSATIONS_PATH || "/me/conversations";
 const STORE = process.env.IG_STORE || "Palu";
 
 const log = (...a) => {
@@ -66,14 +70,15 @@ async function igPost(pathname, payload) {
 /** Daftarkan device IG di tabel devices supaya /inbox menampilkan filter terpisah. */
 function upsertIgDevice() {
   const t = nowIso();
+  const devName = `IG @${OUR_IG_USERNAME}`;
   const row = db.prepare("SELECT id FROM devices WHERE id = ?").get(IG_DEVICE_ID);
   if (!row) {
     db.prepare(`INSERT INTO devices (id,name,number,status,battery,last_seen,connection_type,paired,store)
                 VALUES (?,?,?,?,?,?,?,?,?)`)
-      .run(IG_DEVICE_ID, "IG @ikaral_appleservicepalu", IG_USER_ID, "connected", 100, t, "instagram", 1, STORE);
-    log("device IG terdaftar:", IG_DEVICE_ID);
+      .run(IG_DEVICE_ID, devName, IG_USER_ID, "connected", 100, t, "instagram", 1, STORE);
+    log("device IG terdaftar:", IG_DEVICE_ID, devName);
   } else {
-    db.prepare("UPDATE devices SET status='connected', last_seen=?, battery=100 WHERE id=?").run(t, IG_DEVICE_ID);
+    db.prepare("UPDATE devices SET name=?, status='connected', last_seen=?, battery=100 WHERE id=?").run(devName, t, IG_DEVICE_ID);
   }
 }
 
@@ -133,7 +138,7 @@ async function saveMedia(msgId, attachments) {
 
 async function pollOnce() {
   const state = loadState();
-  const convs = await igGet(`${BASE}/me/conversations?platform=instagram&fields=id,updated_time,participants&limit=50`);
+  const convs = await igGet(`${BASE}${IG_CONVERSATIONS_PATH}?platform=instagram&fields=id,updated_time,participants&limit=50`);
   if (convs?.error) { log("ERR conversations:", JSON.stringify(convs.error).slice(0, 200)); return; }
   const list = convs?.data || [];
   log(`poll: ${list.length} percakapan IG (${list.filter((c) => !state[c.id] || state[c.id] !== c.updated_time).length} baru/berubah)`);
