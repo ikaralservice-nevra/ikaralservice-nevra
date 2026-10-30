@@ -233,3 +233,44 @@ disimpan terpisah; setup harga jual punya pilihan cabang.
 - Rollback: stop 4 service → restore `ikaral.db.pre` + `src-pre.tar.gz` →
   `npm run build` → start 4 service. Atau hapus tabel baru + kolom galeri
   bila hanya ingin membatalkan fitur.
+
+---
+
+## 17. LOKALISASI KATALOG NEVRA + AUTO-PUBLISH GALERI (30 Okt 2026, perintah Kapten)
+
+**Perintah Kapten:** sumber harga Nevra pindah dari `produk.ikaral.id` ke katalog lokal marketing; agent hanya melihat nama, merek, harga jual, dan foto — TIDAK boleh melihat harga modal. Foto yang sudah punya identitas master lengkap harus otomatis naik ke Produk/Katalog dan hilang dari Galeri. Master Palu TIDAK dipulihkan (memang sengaja dihapus; satu sumber master TDC).
+
+### Perubahan kode
+- `src/lib/master.ts`
+  - `resolveMasterRow()`: memulihkan `gallery.master_item_id` yang menunjuk baris master lama/Palu yang sudah dihapus (lewat `master_items_archive_20261028.norm_name` atau nama master).
+  - `publishGalleryItem()`: lookup produk existing by SKU **atau** nama master (mencegah duplikat `-PL`), brand dinormalisasi, foto wajib berhasil dikonversi JPEG.
+  - `autoNameGallery()`: nama vision yang sama persis dengan nama master dianggap skor 1.0 → auto-publish.
+  - `rematchGalleryMaster()` + `publishPendingMasterGallery()`: perbaikan massal + publish massal.
+- `src/app/api/gallery/route.ts`: foto yang sudah punya `product_id` TIDAK ditampilkan di Galeri (default). `?includePublished=1` untuk audit.
+- `src/app/api/gallery/bulk-publish/route.ts` (baru): `{action:"rematch"|"publish"}` owner/admin.
+- `src/lib/baileys-sockets.ts`
+  - Katalog agent: `SELECT id,name,brand,price,stock,unit,category,variant_group` + filter `image <> ''`; **tanpa cost**.
+  - Baris katalog memuat merek: `- NAMA [MEREK] — Rp... (stok...)`.
+  - Sapaan produk laris memakai katalog lokal (bukan API eksternal) saat `price_source='catalog'`.
+  - Filter lama tetap: sparepart Apple/iPhone tidak dijual Nevra (ranah service); aksesoris Apple tetap boleh.
+- `src/lib/public-api.ts` + route publik: field `brand` ditambahkan; cost/margin tetap tidak pernah dikirim.
+
+### Data (30 Okt 2026)
+- `ai_agents.aia_mkn22deb` (Nevra) `price_source` → `catalog`.
+- Rematch: 352 foto dipindai; 144 exact + 1 fuzzy; 207 tanpa master.
+- Bulk publish: 141 foto → 85 produk baru + 56 update; total **87 produk aktif**, semua punya foto, merek, harga > 0.
+- Galeri tersisa **207** (201 web + 6 vision) = belum punya identitas master; tidak dipaksa publish.
+- 145 foto published disembunyikan dari Galeri; masih ada di DB untuk audit.
+- Master tetap 5.309 baris TDC (Palu tidak dipulihkan).
+
+### Verifikasi
+- Tes Nevra: BATT OPPO RENO 10 5G → Rp110.250 (harga master lokal), stok 2, menawarkan foto.
+- Tes Nevra: LCD iPhone → diarahkan ke service (tidak dijual sebagai sparepart).
+- Tes Nevra: harga modal → ditolak ("rahasia toko"), tidak membocorkan cost.
+- `GET /api/gallery` = 207; `?includePublished=1` = 352.
+- Semua 6 service marketing aktif; health 200; 9 device WA connected.
+
+### Backup & rollback
+- Backup: `/root/backups/marketing-local-catalog-20261030-0336/`
+  (`ikaral.db.pre`, `src-pre.tar.gz`, `env.pre`, systemd state).
+- Rollback: stop 6 service marketing → restore `ikaral.db.pre` + `src-pre.tar.gz` → `npm run build` → start 6 service. Atau `git revert <commit>` + build.

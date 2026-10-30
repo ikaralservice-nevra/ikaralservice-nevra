@@ -35,7 +35,7 @@ import {
   recordComplaint,
   extractPhone as extractWaPhone,
 } from "./ikpos-komplain";
-import { buildProdukPriceContext, resolveProdukForOrder, searchProdukCatalog, fetchProdukImageBase64, searchProdukAlternatives } from "./produk-pricelist";
+import { buildProdukPriceContext, resolveProdukForOrder, searchProdukCatalog, fetchProdukImageBase64, searchProdukAlternatives, isAppleRepairPart } from "./produk-pricelist";
 import {
   replyCarriesPrice,
   schedulePriceFollowUps,
@@ -1130,26 +1130,50 @@ async function sendNevraGreetingFlow(
     .prepare(`SELECT body FROM messages WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1`)
     .get(convoId) as { body?: string } | undefined;
   if (!lastMsg || String(lastMsg.body ?? "").trim() !== halo1.trim()) return;
-  const tawaran = await buildTawaranLaris();
+  const tawaran = await buildTawaranLaris(String(agent.price_source ?? "catalog"));
   if (tawaran) {
     const ok2 = await sendTextMessage(deviceId, fromJid, tawaran);
     if (ok2) persistOutMessage(db, convoId, tawaran, agentName, deviceId, "text", agentId);
   }
 }
 
-/** Tawaran 3–5 produk laris dari API live produk.ikaral.id; fallback daftar statis. */
-async function buildTawaranLaris(): Promise<string> {
+/** Tawaran 3–5 produk laris: katalog lokal marketing (default) atau API lama. */
+async function buildTawaranLaris(priceSource = "catalog"): Promise<string> {
   const keywords = ["kabel data", "charger", "headset", "tempered glass", "power bank"];
   const picked: { name: string; formattedPrice: string }[] = [];
-  try {
-    for (const kw of keywords) {
-      if (picked.length >= 5) break;
-      const items = await searchProdukCatalog(kw, 4, true);
-      const item = items.find((it) => it.stockKnown && it.stock > 0 && it.price > 0);
-      if (item) picked.push({ name: item.name, formattedPrice: item.formattedPrice });
+  if (priceSource === "produk") {
+    try {
+      for (const kw of keywords) {
+        if (picked.length >= 5) break;
+        const items = await searchProdukCatalog(kw, 4, true);
+        const item = items.find((it) => it.stockKnown && it.stock > 0 && it.price > 0);
+        if (item) picked.push({ name: item.name, formattedPrice: item.formattedPrice });
+      }
+    } catch {
+      /* fallback statis di bawah */
     }
-  } catch {
-    /* fallback statis di bawah */
+  } else {
+    try {
+      const db = getDb();
+      const rows = db
+        .prepare(
+          `SELECT name, price FROM products
+           WHERE active = 1 AND image IS NOT NULL AND image <> ''
+             AND price > 0 AND stock > 0
+           ORDER BY sold DESC, RANDOM() LIMIT 8`
+        )
+        .all() as { name: string; price: number }[];
+      for (const row of rows) {
+        if (picked.length >= 5) break;
+        if (isAppleRepairPart(String(row.name))) continue;
+        picked.push({
+          name: String(row.name),
+          formattedPrice: `Rp${Number(row.price).toLocaleString("id-ID")}`,
+        });
+      }
+    } catch {
+      /* fallback statis di bawah */
+    }
   }
   const lines: string[] = [];
   if (picked.length >= 3) {
@@ -3404,11 +3428,27 @@ export function buildExtraContext(
 
   let products = db
     .prepare(
-      `SELECT id, name, price, stock, unit, category, variant_group FROM products WHERE active = 1 ORDER BY sold DESC, name`
+      `SELECT id, name, brand, price, stock, unit, category, variant_group
+       FROM products
+       WHERE active = 1 AND image IS NOT NULL AND image <> ''
+       ORDER BY sold DESC, name`
     )
-    .all() as { id: string; name: string; price: number; stock: number; unit: string; category: string; variant_group?: string }[];
+    .all() as {
+      id: string;
+      name: string;
+      brand?: string;
+      price: number;
+      stock: number;
+      unit: string;
+      category: string;
+      variant_group?: string;
+    }[];
 
   if (!dataAccess.catalog_master) products = [];
+
+  // 09 Okt 2026 (perintah Kapten, tetap berlaku): sparepart Apple/iPhone =
+  // ranah SERVICE, bukan sales Nevra. Aksesoris Apple tetap boleh.
+  products = products.filter((p) => !isAppleRepairPart(String(p.name ?? "")));
 
   if (scopeMode === "categories") {
     const catScope = scopeCategories.map((s) => s.toLowerCase());
@@ -3452,7 +3492,7 @@ export function buildExtraContext(
   if (priceSource === "catalog" && products.length) {
     const catalogLines = products.map((p) =>
       priceSource === "catalog"
-        ? `- ${p.name} — Rp${p.price}/${p.unit || "pcs"} (stok: ${p.stock})`
+        ? `- ${p.name}${p.brand ? ` [${p.brand}]` : ""} — Rp${p.price}/${p.unit || "pcs"} (stok: ${p.stock})`
         : `- ${p.name} (stok: ${p.stock})`
     );
     lines.push(

@@ -43,9 +43,9 @@ export async function GET(req: NextRequest) {
   const rows = (
     category
       ? db
-          .prepare(`SELECT id, sku, name, category, price, stock, unit FROM products WHERE active = 1 AND category = ? ORDER BY name LIMIT ?`)
+          .prepare(`SELECT id, sku, name, brand, category, price, stock, unit FROM products WHERE active = 1 AND category = ? ORDER BY name LIMIT ?`)
           .all(category, limit)
-      : db.prepare(`SELECT id, sku, name, category, price, stock, unit FROM products WHERE active = 1 ORDER BY name LIMIT ?`).all(limit)
+      : db.prepare(`SELECT id, sku, name, brand, category, price, stock, unit FROM products WHERE active = 1 ORDER BY name LIMIT ?`).all(limit)
   ) as Record<string, unknown>[];
 
   return NextResponse.json({ products: rows.filter((row) => productIsInAgentScope(row, scope)).map(toPublicProduct) });

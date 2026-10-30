@@ -184,6 +184,68 @@ export function rowsForBranch(group: MasterGroup, branch: string): MasterRow | u
   return group.rows.find((r) => r.cabang.toLowerCase().includes(target));
 }
 
+/** Merek tampilan untuk katalog. Prioritaskan hasil vision; fallback dari nama master. */
+function inferBrand(name: string): string {
+  const n = String(name || "").toUpperCase();
+  const brands: [RegExp, string][] = [
+    [/\bBT-ACC\b|\bBT ACC\b/, "BT-ACC"],
+    [/\bPAPADA\b/, "PAPADA"],
+    [/\b(IPHONE|IPAD|MACBOOK|AIRPODS|APPLE)\b/, "Apple"],
+    [/\bSAMSUNG\b|\bSAM\b/, "Samsung"],
+    [/\bOPPO\b/, "OPPO"],
+    [/\bVIVO\b/, "Vivo"],
+    [/\bREALME\b/, "Realme"],
+    [/\bXIAOMI\b|\bREDMI\b|\bPOCO\b/, "Xiaomi"],
+    [/\bINFINIX\b/, "Infinix"],
+    [/\bTECNO\b/, "Tecno"],
+    [/\bITEL\b/, "Itel"],
+    [/\bNOKIA\b/, "Nokia"],
+    [/\bHUAWEI\b/, "Huawei"],
+    [/\bHONOR\b/, "Honor"],
+    [/\bBLACK SHARK\b|\bBLACKSHARK\b/, "Black Shark"],
+  ];
+  for (const [re, brand] of brands) if (re.test(n)) return brand;
+  return "";
+}
+
+function canonicalBrand(value: string): string {
+  const v = String(value || "").trim().toLowerCase().replace(/\s+/g, " ");
+  const map: Record<string, string> = {
+    "bt-acc": "BT-ACC",
+    "bt acc": "BT-ACC",
+    papada: "PAPADA",
+    apple: "Apple",
+    iphone: "Apple",
+    samsung: "Samsung",
+    sam: "Samsung",
+    oppo: "OPPO",
+    vivo: "Vivo",
+    realme: "Realme",
+    xiaomi: "Xiaomi",
+    redmi: "Xiaomi",
+    poco: "Xiaomi",
+    infinix: "Infinix",
+    tecno: "Tecno",
+    itel: "Itel",
+    nokia: "Nokia",
+    huawei: "Huawei",
+    honor: "Honor",
+    "black shark": "Black Shark",
+    blackshark: "Black Shark",
+  };
+  return map[v] || String(value || "").trim();
+}
+
+function brandFor(name: string, aiBrand: string): string {
+  const n = String(name || "").toUpperCase();
+  if (/\bBT-ACC\b|\bBT ACC\b/.test(n)) return "BT-ACC";
+  if (/\bPAPADA\b/.test(n)) return "PAPADA";
+  if (/\b(IPHONE|IPAD|MACBOOK|AIRPODS|APPLE)\b/.test(n)) return "Apple";
+  const fromAi = canonicalBrand(aiBrand);
+  if (fromAi) return fromAi;
+  return inferBrand(name);
+}
+
 function defaultBranch(): string {
   const db = getDb();
   const row = db.prepare(`SELECT default_price_branch FROM settings WHERE id = 'set'`).get() as
@@ -533,6 +595,55 @@ export async function webIdentify(query: string): Promise<{
 /* Publish ke katalog                                                  */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Cari master yang masih valid untuk sebuah foto.
+ * Sejak master Palu dihapus (perintah Kapten 30 Okt 2026), sebagian
+ * gallery.master_item_id menunjuk baris yang sudah tidak ada. Pulihkan lewat
+ * norm_name arsip / nama master, lalu fallback fuzzy yang aman.
+ */
+function resolveMasterRow(
+  db: ReturnType<typeof getDb>,
+  gallery: Record<string, unknown>
+): MasterRow | undefined {
+  const masterId = String(gallery.master_item_id ?? "");
+  if (masterId) {
+    const direct = db.prepare(`SELECT * FROM master_items WHERE id = ?`).get(masterId) as
+      | MasterRow
+      | undefined;
+    if (direct) return direct;
+  }
+
+  if (masterId) {
+    const old = db
+      .prepare(`SELECT norm_name FROM master_items_archive_20261028 WHERE id = ?`)
+      .get(masterId) as { norm_name?: string } | undefined;
+    const oldNorm = String(old?.norm_name ?? "");
+    if (oldNorm) {
+      const row = db
+        .prepare(`SELECT * FROM master_items WHERE norm_name = ? LIMIT 1`)
+        .get(oldNorm) as MasterRow | undefined;
+      if (row) return row;
+    }
+  }
+
+  const query = String(gallery.ai_name || gallery.external_name || gallery.name || "").trim();
+  if (!query) return undefined;
+  const exact = db
+    .prepare(`SELECT * FROM master_items WHERE norm_name = ? LIMIT 1`)
+    .get(normalizeMasterName(query)) as MasterRow | undefined;
+  if (exact) return exact;
+
+  const match = matchMaster({
+    name: query,
+    keyText: String(gallery.ai_key_text ?? ""),
+    code: String(gallery.external_sku ?? ""),
+  });
+  if (match && match.score >= 0.85) {
+    return rowsForBranch(match.group, defaultBranch()) ?? match.group.rows[0];
+  }
+  return undefined;
+}
+
 /** Buat/perbarui produk dari foto galeri + simpan harga dua cabang. */
 export async function publishGalleryItem(galleryId: string, actor = "Galeri AI"): Promise<{
   productId: string;
@@ -544,13 +655,8 @@ export async function publishGalleryItem(galleryId: string, actor = "Galeri AI")
     | Record<string, unknown>
     | undefined;
   if (!gallery) throw new Error("Foto tidak ditemukan.");
-  const masterId = String(gallery.master_item_id ?? "");
-  if (!masterId) throw new Error("Foto belum punya pasangan master. Jalankan analisis AI dulu.");
-
-  const master = db.prepare(`SELECT * FROM master_items WHERE id = ?`).get(masterId) as
-    | MasterRow
-    | undefined;
-  if (!master) throw new Error("Master barang tidak ditemukan.");
+  const master = resolveMasterRow(db, gallery);
+  if (!master) throw new Error("Foto belum punya pasangan master yang valid.");
 
   const norm = master.norm_name || normalizeMasterName(master.nama);
   const groupRows = db
@@ -566,14 +672,21 @@ export async function publishGalleryItem(galleryId: string, actor = "Galeri AI")
   try {
     imageJpeg = await toJpegBase64(Buffer.from(dataB64, "base64"), { maxDim: 900, quality: 82 });
   } catch {
-    imageJpeg = "";
+    throw new Error("Gagal mengubah foto ke JPEG — foto tidak dipublikasikan.");
   }
+  if (!imageJpeg) throw new Error("Foto kosong setelah dikonversi — tidak dipublikasikan.");
 
-  const existing = db
+  const bySku = db
     .prepare(`SELECT id, image FROM products WHERE sku = ?`)
     .get(primary.kode_barang) as { id: string; image: string | null } | undefined;
+  const existing =
+    bySku ??
+    (db.prepare(`SELECT id, image, name FROM products`).all() as { id: string; image: string | null; name: string }[]).find(
+      (p) => normalizeMasterName(p.name) === norm
+    );
 
   const productId = existing?.id ?? uid("prod");
+  const brand = brandFor(master.nama, String(gallery.ai_brand ?? ""));
   // Ambil deskripsi faktual dari hasil vision/web (ai_raw), lalu caption.
   let aiDescription = "";
   try {
@@ -593,12 +706,15 @@ export async function publishGalleryItem(galleryId: string, actor = "Galeri AI")
 
   if (existing) {
     db.prepare(
-      `UPDATE products SET name = ?, category = ?, cost = ?, price = ?, margin = ?,
+      `UPDATE products SET name = ?, brand = CASE WHEN ? <> '' THEN ? ELSE brand END,
+         category = ?, cost = ?, price = ?, margin = ?,
          description = CASE WHEN description = '' THEN ? ELSE description END,
          image = CASE WHEN image IS NULL OR image = '' THEN ? ELSE image END
        WHERE id = ?`
     ).run(
       master.nama,
+      brand,
+      brand,
       master.kategori || "Umum",
       primary.harga_beli,
       primary.harga_jual,
@@ -619,7 +735,7 @@ export async function publishGalleryItem(galleryId: string, actor = "Galeri AI")
       description,
       primary.harga_jual,
       primary.harga_beli,
-      String(gallery.ai_brand ?? ""),
+      brand,
       primary.stok,
       master.kategori || "Umum",
       imageJpeg || null,
@@ -750,7 +866,11 @@ export async function autoNameGallery(input: {
       if (match) {
         const primary =
           rowsForBranch(match.group, defaultBranch()) ?? match.group.rows[0]!;
-        const confident = match.score >= 0.9 || match.exactCode;
+        const exactName =
+          normalizeMasterName(vision.title) === normalizeMasterName(match.group.name) ||
+          normalizeMasterName(String(row.external_name ?? "")) === normalizeMasterName(match.group.name);
+        const effectiveScore = exactName ? 1 : match.score;
+        const confident = match.exactCode || exactName || effectiveScore >= 0.9;
         // 28 Okt 2026 (audit): nama file galeri ikut diganti — utamakan nama master.
         const extMatch = String(row.name ?? "").match(/\.[A-Za-z0-9]{2,5}$/);
         const extSuffix = extMatch ? extMatch[0] : ".webp";
@@ -765,30 +885,37 @@ export async function autoNameGallery(input: {
           vision.brand || "",
           primary.kategori || vision.category || "",
           vision.keyText,
-          Math.max(vision.confidence, match.score),
-          JSON.stringify({ vision, matchScore: match.score, exactCode: match.exactCode }),
+          Math.max(vision.confidence, effectiveScore),
+          JSON.stringify({ vision, matchScore: effectiveScore, exactCode: match.exactCode, exactName }),
           `${vision.model} + master`,
           nowIso(),
           confident ? "siap" : "pending",
           primary.id,
-          match.score,
+          effectiveScore,
           primary.cabang,
           id
         );
 
         let productId: string | undefined;
+        let publishError = "";
         if (input.publish && confident) {
-          const pub = await publishGalleryItem(id, "Galeri AI");
-          productId = pub.productId;
-          published += 1;
+          try {
+            const pub = await publishGalleryItem(id, "Galeri AI");
+            productId = pub.productId;
+            published += 1;
+          } catch (e) {
+            publishError = e instanceof Error ? e.message : "Gagal publish";
+            db.prepare(`UPDATE gallery SET review_status = 'siap' WHERE id = ?`).run(id);
+          }
         }
         results.push({
           id,
           name: match.group.name,
           status: "master",
-          score: Number(match.score.toFixed(2)),
+          score: Number(effectiveScore.toFixed(2)),
           branch: primary.cabang,
           productId,
+          ...(publishError ? { error: publishError } : {}),
         });
         continue;
       }
@@ -841,6 +968,150 @@ export async function autoNameGallery(input: {
   }
 
   return { results, processed: results.length, published };
+}
+
+/**
+ * Perbaiki master_item_id galeri yang menunjuk baris master lama (mis. Palu
+ * yang sudah dihapus). Cocokkan ulang lewat norm_name resmi, lalu fuzzy aman.
+ * Tidak memanggil AI / tidak mengubah foto — hanya metadata master.
+ */
+export function rematchGalleryMaster(): {
+  scanned: number;
+  exact: number;
+  fuzzy: number;
+  unmatched: number;
+  updated: number;
+} {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT id, ai_name, external_name, name, master_item_id, master_score, review_status,
+              product_id, ai_key_text, external_sku
+       FROM gallery WHERE media_type LIKE 'image/%' ORDER BY created_at ASC`
+    )
+    .all() as Record<string, unknown>[];
+  const masterRows = db
+    .prepare(`SELECT id, nama, norm_name, cabang FROM master_items`)
+    .all() as { id: string; nama: string; norm_name: string; cabang: string }[];
+  const byNorm = new Map(masterRows.map((m) => [m.norm_name || normalizeMasterName(m.nama), m]));
+
+  let exact = 0;
+  let fuzzy = 0;
+  let unmatched = 0;
+  let updated = 0;
+  const upd = db.prepare(
+    `UPDATE gallery SET master_item_id = ?, master_branch = ?, master_score = ?,
+       ai_source = 'master',
+       review_status = CASE
+         WHEN review_status = 'published' THEN 'published'
+         WHEN ? >= 0.9 THEN 'siap'
+         ELSE review_status
+       END
+     WHERE id = ?`
+  );
+
+  db.exec("BEGIN");
+  try {
+    for (const row of rows) {
+      const query = String(row.ai_name || row.external_name || row.name || "").trim();
+      if (!query) {
+        unmatched += 1;
+        continue;
+      }
+      const nq = normalizeMasterName(query);
+      let master = byNorm.get(nq);
+      let score = 1;
+      if (!master) {
+        const m = matchMaster({
+          name: query,
+          keyText: String(row.ai_key_text ?? ""),
+          code: String(row.external_sku ?? ""),
+        });
+        if (m && m.score >= 0.85) {
+          master = byNorm.get(m.group.norm) ?? {
+            id: m.group.rows[0]!.id,
+            nama: m.group.name,
+            norm_name: m.group.norm,
+            cabang: m.group.rows[0]!.cabang,
+          };
+          score = m.score;
+        }
+      }
+      if (!master) {
+        unmatched += 1;
+        continue;
+      }
+      if (score === 1) exact += 1;
+      else fuzzy += 1;
+      const oldId = String(row.master_item_id ?? "");
+      const oldScore = Number(row.master_score ?? 0);
+      if (oldId !== master.id || Math.abs(oldScore - score) > 0.001) updated += 1;
+      upd.run(master.id, master.cabang, score, score, String(row.id));
+    }
+    db.exec("COMMIT");
+  } catch (e) {
+    db.exec("ROLLBACK");
+    throw e;
+  }
+  invalidateMasterCache();
+  return { scanned: rows.length, exact, fuzzy, unmatched, updated };
+}
+
+/**
+ * Publish massal foto yang sudah punya identitas master lengkap.
+ * Semua field yang dibutuhkan (nama, merek, harga jual, foto) berasal dari
+ * master + foto galeri; harga modal hanya disimpan ke products.cost dan
+ * TIDAK pernah masuk konteks agent.
+ */
+export async function publishPendingMasterGallery(input?: {
+  limit?: number;
+  minScore?: number;
+}): Promise<{
+  processed: number;
+  published: number;
+  created: number;
+  updated: number;
+  failed: number;
+  errors: { id: string; error: string }[];
+}> {
+  const db = getDb();
+  const limit = Math.min(500, Math.max(1, Number(input?.limit ?? 500) || 500));
+  const minScore = Math.min(1, Math.max(0, Number(input?.minScore ?? 0.9) || 0.9));
+  const rows = db
+    .prepare(
+      `SELECT id FROM gallery
+       WHERE media_type LIKE 'image/%'
+         AND (product_id IS NULL OR product_id = '')
+         AND master_item_id <> ''
+         AND master_score >= ?
+         AND review_status IN ('pending', 'siap')
+       ORDER BY master_score DESC, created_at ASC
+       LIMIT ?`
+    )
+    .all(minScore, limit) as { id: string }[];
+
+  let published = 0;
+  let created = 0;
+  let updated = 0;
+  const errors: { id: string; error: string }[] = [];
+  for (const row of rows) {
+    try {
+      const pub = await publishGalleryItem(row.id, "Galeri AI (bulk)");
+      published += 1;
+      if (pub.created) created += 1;
+      else updated += 1;
+    } catch (e) {
+      errors.push({ id: row.id, error: e instanceof Error ? e.message : "Gagal publish" });
+    }
+  }
+  return {
+    processed: rows.length,
+    published,
+    created,
+    updated,
+    failed: errors.length,
+    errors: errors.slice(0, 20),
+  };
 }
 
 export function getBranchPrices(productIds: string[]): Record<string, Record<string, { cost: number; price: number; stock: number }>> {

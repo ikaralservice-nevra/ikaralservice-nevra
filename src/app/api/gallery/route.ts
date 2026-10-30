@@ -110,11 +110,14 @@ export async function GET(req: NextRequest) {
   if (!__auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const db = getDb();
   await hydrateProductPhotos(db);
+  const includePublished =
+    new URL(req.url).searchParams.get("includePublished") === "1";
   const rows = db
     .prepare(
       `SELECT g.*, p.name AS product_name
        FROM gallery g
        LEFT JOIN products p ON p.id = g.product_id
+       ${includePublished ? "" : "WHERE (g.product_id IS NULL OR g.product_id = '')"}
        ORDER BY g.created_at DESC`
     )
     .all() as Record<string, unknown>[];

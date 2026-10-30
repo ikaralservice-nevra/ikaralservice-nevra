@@ -29,6 +29,7 @@ export function checkPublicApiKey(apiKey: string | null | undefined, agentId?: s
 export interface PublicProduct {
   sku: string;
   name: string;
+  brand: string;
   category: string;
   price: number;
   stock: number;
@@ -40,6 +41,7 @@ export function toPublicProduct(r: Record<string, unknown>): PublicProduct {
   return {
     sku: String(r.sku ?? ""),
     name: String(r.name ?? ""),
+    brand: String(r.brand ?? ""),
     category: String(r.category ?? "Umum"),
     price: Number(r.price ?? 0),
     stock: Number(r.stock ?? 0),

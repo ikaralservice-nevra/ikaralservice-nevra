@@ -18,7 +18,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ sku: string
   const { sku } = await ctx.params;
   const db = getDb();
   const row = db
-    .prepare(`SELECT sku, name, category, price, stock, unit, description, image FROM products WHERE sku = ? AND active = 1`)
+    .prepare(`SELECT sku, name, brand, category, price, stock, unit, description, image FROM products WHERE sku = ? AND active = 1`)
     .get(String(sku).trim().toUpperCase()) as Record<string, unknown> | undefined;
   if (!row) return NextResponse.json({ error: "Produk tidak ditemukan" }, { status: 404 });
   if (!productIsInAgentScope(row, getAgentProductScope(String(agentId)))) {
