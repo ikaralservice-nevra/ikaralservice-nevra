@@ -274,3 +274,26 @@ disimpan terpisah; setup harga jual punya pilihan cabang.
 - Backup: `/root/backups/marketing-local-catalog-20261030-0336/`
   (`ikaral.db.pre`, `src-pre.tar.gz`, `env.pre`, systemd state).
 - Rollback: stop 6 service marketing → restore `ikaral.db.pre` + `src-pre.tar.gz` → `npm run build` → start 6 service. Atau `git revert <commit>` + build.
+
+---
+
+## 18. STOCK KATALOG +5 & MENU PRICELIST SERVICE (30 Okt 2026, perintah Kapten)
+
+### Stock
+- Semua 87 produk aktif di Produk/Katalog ditambah **+5 pcs** (produk `stock` dan `product_branch_prices.stock`).
+- Hasil: total stok katalog 700 pcs; stok per produk min 5, max 47. Tidak ada produk tanpa stok.
+- Verifikasi Nevra: BATT OPPO RENO 10 5G → stok 7 pcs (2 + 5).
+
+### Pricelist Service
+- Menu baru **Pricelist Service** (`/service-pricelist`) di bagian Operasional.
+- Halaman read-only: tab **Apple Devices** & **Android**, pencarian, filter kategori, statistik, tabel model/kategori/sparepart/grade/garansi/harga/stok/status.
+- API: `GET /api/service-pricelist?platform=APPLE|ANDROID&q=...&refresh=1` (login required).
+- Sumber: `produk.ikaral.id/api/v1/public/pricelist/<PLATFORM>`; Apple live dari `service.ikaral.id` (2.896 item); Android saat ini 49 baris diagnosis/kerusakan, sebagian belum punya harga.
+- Cache memori 5 menit; tombol "Segarkan" memaksa refresh.
+- Token API baru di ICIS: name `Marketing App - Service Pricelist`, id `cm_mkt_svc_mvufrpbe`, prefix `ik_9b3123...`, scope **SERVICE**, quota 1000/hari. Raw token hanya disimpan di `/opt/marketing-ikaral/.env` (mode 600) sebagai `PRODUK_SERVICE_API_TOKEN` + `PRODUK_SERVICE_API_URL`.
+
+### Backup/rollback
+- Backup: `/root/backups/marketing-stock-servicepl-20261030-0352/`
+  (`ikaral.db.pre`, `icis-production.db.pre`, `marketing.env.pre`, integrity check).
+- Rollback stok: restore `ikaral.db.pre` (atau `UPDATE products SET stock=stock-5 ...`).
+- Rollback menu: revert commit + build. Rollback token: hapus baris `ApiToken` id `cm_mkt_svc_mvufrpbe`, hapus dua baris `PRODUK_SERVICE_*` dari `.env`, restart marketing-ikaral.

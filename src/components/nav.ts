@@ -16,6 +16,7 @@ import {
   Printer,
   Share2,
   Images,
+  Wrench,
   type LucideIcon,
 } from "lucide-react";
 
@@ -35,6 +36,7 @@ export const NAV_SECTIONS: { label: string; items: NavItem[] }[] = [
       { title: "Dashboard", href: "/", icon: LayoutDashboard, section: "Operasional" },
       { title: "Inbox / Chat", href: "/inbox", icon: MessageSquare, section: "Operasional" },
       { title: "Produk / Katalog", href: "/products", icon: Package, section: "Operasional" },
+      { title: "Pricelist Service", href: "/service-pricelist", icon: Wrench, section: "Operasional" },
       { title: "Orders", href: "/orders", icon: ShoppingCart, section: "Operasional" },
       { title: "Penjualan", href: "/sales", icon: Receipt, section: "Operasional" },
       { title: "Print Center", href: "/print", icon: Printer, section: "Operasional" },
