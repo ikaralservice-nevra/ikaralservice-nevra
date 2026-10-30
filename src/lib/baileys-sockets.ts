@@ -2387,15 +2387,22 @@ async function maybeAutoReply(
         // 20 Okt 2026: Nevra TIDAK memakai greeting toko statis. Jika pesan
         // pertama bukan sapaan murni (mis. langsung tanya produk), lanjut ke AI.
       } else if (greeting) {
-        logAutoReply("greeting", convoId, body, deviceId);
-        const ready = await waitForDeviceConnected(deviceId, 5000);
-        if (ready) {
-          const sent = await sendTextMessage(deviceId, fromJid, greeting);
-          if (sent) {
-            persistOutMessage(db, convoId, greeting, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+        // 30 Okt 2026 (perintah Kapten): sapaan statis HANYA untuk pesan pertama
+        // yang murni sapaan. Kalau pesan pertama sudah berisi pertanyaan (mis.
+        // "mau tanya servis Iwatch"), JANGAN cuma kirim sapaan lalu berhenti —
+        // lanjut ke AI supaya pertanyaannya dijawab.
+        if (isPureGreeting(body)) {
+          logAutoReply("greeting", convoId, body, deviceId);
+          const ready = await waitForDeviceConnected(deviceId, 5000);
+          if (ready) {
+            const sent = await sendTextMessage(deviceId, fromJid, greeting);
+            if (sent) {
+              persistOutMessage(db, convoId, greeting, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+            }
           }
+          return;
         }
-        return;
+        // Pertanyaan langsung di pesan pertama → jatuh ke AI di bawah.
       }
     }
 
