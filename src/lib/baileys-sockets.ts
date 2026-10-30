@@ -5096,9 +5096,9 @@ async function runUnrepliedCatchUp(onlyDeviceId?: string): Promise<void> {
           }
         }
         const device = db
-          .prepare(`SELECT id, number, phone, ai_paused, status, paired, connection_type FROM devices WHERE id = ?`)
+          .prepare(`SELECT id, number, ai_paused, status, paired, connection_type FROM devices WHERE id = ?`)
           .get(r.deviceId) as
-          | { id: string; number?: string; phone?: string; ai_paused?: number; status?: string; paired?: number; connection_type?: string }
+          | { id: string; number?: string; ai_paused?: number; status?: string; paired?: number; connection_type?: string }
           | undefined;
         if (!device || Number(device.ai_paused ?? 0) === 1) continue;
         // Hanya device WA QR — jangan sentuh jalur Instagram (modul terpisah).
@@ -5118,7 +5118,7 @@ async function runUnrepliedCatchUp(onlyDeviceId?: string): Promise<void> {
         const agents = db
           .prepare(`SELECT * FROM ai_agents WHERE active = 1 ORDER BY created_at ASC`)
           .all() as Record<string, unknown>[];
-        const devicePhone = normalizeWaNumber(String(device.number ?? device.phone ?? ""));
+        const devicePhone = normalizeWaNumber(String(device.number ?? ""));
         let agent: Record<string, unknown> | undefined;
         for (const a of agents) {
           let nums: string[] = [];

@@ -161,12 +161,16 @@ export interface BookingTemplateData {
 export function parseBookingTemplate(text: string): BookingTemplateData | null {
   const t = String(text ?? "");
   const grab = (label: string): string => {
-    const m = t.match(new RegExp(`${label}\\s*[:=]\\s*([^\\n]+)`, "i"));
-    return m ? m[1].trim() : "";
+    // 30 Okt 2026 (perintah Kapten): alternasi WAJIB dibungkus (?:...) — sebelumnya
+    // "merk|brand" match kata "Merk" saja tanpa grup capture → m[1] undefined →
+    // .trim() crash → data template customer tidak pernah masuk ke booking.
+    const m = t.match(new RegExp(`(?:${label})\\s*[:=]\\s*([^\\n]+)`, "i"));
+    if (!m || m[1] === undefined) return "";
+    return String(m[1]).trim();
   };
   const data: BookingTemplateData = {
-    name: grab("nama(\\s+lengkap)?"),
-    phone: grab("(no\\.?\\s*)?(wa|hp|whatsapp|telepon|ponsel)"),
+    name: grab("nama(?:\\s+lengkap)?"),
+    phone: grab("(?:no\\.?\\s*)?(?:wa|hp|whatsapp|telepon|ponsel)"),
     address: grab("alamat"),
     brand: grab("merk|brand"),
     model: grab("tipe|type|model"),
