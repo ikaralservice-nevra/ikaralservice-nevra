@@ -356,3 +356,72 @@ laman "Orderan Batal", (2) teks aneh dibalas "kak sepertinya salah ketik",
   `/root/backups/icis-android-pricelist-20261030-090419/` (src+DB+dist).
 - Rollback marketing: stop 6 service → restore backup → build → start.
 - Rollback ICIS: `git revert 822b0b2` → `npm run build` → `pm2 restart icis-backend`.
+
+---
+
+## 20. UJI iKiko END-TO-END + 3 BUG DITEMUKAN (30 Okt 2026, perintah Kapten)
+
+**Perintah Kapten:** uji iKiko (CS service) — 3 pertanyaan harga per line WA yang dia
+handle, campur iPhone/Android, lihat harga yang dia terima, sampai kupon booking
+terbit. Target Kapten: iKiko mantap → customer datang dengan harga itu → teknisi
+tidak "akal-akalan".
+
+### Metode uji (tanpa WA fisik tambahan)
+- Pesan masuk disimulasikan via jalur watchdog catch-up (inject baris messages
+  inbound >6 menit → engine produksi memproses & balas ASLI dari line iKiko ke
+  nomor Kapten 6282159951988). Line iKiko: ww9pj2ja (Manado), nny8pswq (Admin/Pusat),
+  9k162omh (Manado 2), avqfu1z0 (Palu).
+- ⚠️ Line Admin/Pusat = nomor Kapten sendiri → saat uji, balasan line lain masuk ke
+  socket line Admin → AI Admin balas balik → **loop antar-line**. Line Admin
+  DI-PAUSE (ai_paused=1) selama uji — **WAJIB di-unpause setelah uji selesai**.
+
+### Hasil uji harga (bukti)
+- **iPhone = BENAR (persis pricelist service.ikaral.id):** LCD 11 Standar 650rb /
+  Ori Super 970rb / OLED 1,4jt · LCD 11 Pro Max Standar 810rb · baterai XR
+  520/630/840rb ✓.
+- **Android = DIKARANG** (iKiko belum tersambung sumber harga Android): A05s baterai
+  "200–350rb", Redmi Note 10 LCD "450–650rb", Infinix Hot 30 "350–700rb", Vivo Y12
+  "350–550rb" — semua "estimasi beberapa hari terakhir" TANPA sumber nyata.
+  → CELAH "harga akal-akalan" TERBUKTI. Perlu fase berikutnya: sambungkan iKiko ke
+  pricelist Android (endpoint ICIS /api/v1/public/pricelist/ANDROID — 5.970 item
+  berharga, fix pagi ini) + rumus deterministik (MEMORY.md).
+
+### Booking flow (setelah 2 bug di-fix — SELURUH tahap deterministik JALAN)
+1. AI tulis BOOKING → draft `BKG-202610-0002` (Yanri, iPhone 11).
+2. Template data (Nama/WA/Alamat/Merk/Tipe/Keluhan) → parse deterministik → status
+   `menunggu_lokasi` + minta sharelok (klik 📎 → Lokasi).
+3. Follow-up booking otomatis jalan. **Menunggu sharelok ASLI dari HP Kapten ke
+   0821-2012-00789 (line Palu) → kupon PNG otomatis + monitor booking_kupon.**
+   Status saat dicatat: belum sharelok (15:03 UTC).
+
+### 3 bug ditemukan & diperbaiki (commit `a70ff63`)
+1. **Watchdog catch-up mati diam-diam** (sejak commit 16 Okt): query `SELECT ... phone`
+   pada tabel devices TANPA kolom phone → SQL error tertelan catch → SEMUA pesan
+   terlewat >6 menit TIDAK PERNAH di-catch-up. Ditemukan via debug log sementara.
+   Fix: hapus kolom `phone` dari SELECT. **Terverifikasi: catch-up kini memproses
+   & membalas pesan terlewat.**
+2. **parseBookingTemplate crash** pada label "Merk:"/"Tipe:" — regex `merk|brand`
+   tanpa grup → alternatif pertama match kata saja, grup capture undefined →
+   `.trim()` error → data template customer TIDAK PERNAH masuk booking. Fix:
+   bungkus alternasi `(?:...)` + guard undefined. **Terverifikasi: semua field
+   terparse + booking terisi penuh.**
+3. **Balasan GANDA saat catch-up** (BELUM di-fix, butuh keputusan): baileys-sockets
+   dikompilasi 2 chunk (instrumentation + route) → 2 instance state terpisah
+   (sockets/catchUpAttempts/busy-lock) → tiap pesan catch-up diproses & dibalas
+   2× dengan teks beda. Perlu: state singleton via globalThis / gate chunk route
+   / dedup pesan. JANGAN diubah tanpa perintah Kapten (risiko double-reply normal
+   vs catch-up).
+
+### Catatan teknis uji
+- Backdate pesan uji harus LEBIH BARU dari reply terakhir di convo (>6 menit umur,
+  < reply terakhir) — kalau tidak, catch-up anggap "sudah dibalas".
+- Injeksi loop terjadi saat customer uji = nomor line yang sama (self-chat).
+- Customer uji: `cus_rrlsmf91` (wa 6282159951988, nama diubah jadi "Yanri" — itu
+  nomor Kapten sendiri, sebelumnya bernama "Ikaral_admin Service").
+- Baris uji tersimpan di DB (convo convo_f5m0w2vc5k/4s8aucf89x/ywgq1zonv8/mefykz4ohj)
+  — belum dihapus (bukti). Bersihkan bila Kapten perintahkan.
+
+### Backup & rollback
+- Backup pra-sesi: `/root/backups/marketing-20261030-084948/` (sebelum fitur Orderan
+  Batal) — fitur Orderan Batal + typo + Android pricelist di commit `1790495`.
+- Rollback 2 fix terakhir: `git revert a70ff63` → stop 6 service → build → start.
