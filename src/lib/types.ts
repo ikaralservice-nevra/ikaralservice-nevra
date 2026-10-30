@@ -197,6 +197,7 @@ export interface Order {
   createdAt: string;
   paidAt: string | null;
   expiredAt: string | null;
+  cancelledAt: string | null;
 }
 
 export interface Agent {

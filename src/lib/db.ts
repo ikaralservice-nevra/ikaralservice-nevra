@@ -882,6 +882,8 @@ export function ensureSchema() {
   addColumnIfMissing(conn, "gallery", "ai_source", "ai_source TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "gallery", "published_at", "published_at TEXT");
   addColumnIfMissing(conn, "settings", "default_price_branch", "default_price_branch TEXT NOT NULL DEFAULT 'Palu'");
+  // 30 Okt 2026 (perintah Kapten): laman "Orderan Batal" — catat waktu order dibatalkan.
+  addColumnIfMissing(conn, "orders", "cancelled_at", "cancelled_at TEXT");
 }
 
 function addColumnIfMissing(

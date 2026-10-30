@@ -22,6 +22,7 @@ import {
   setDeviceStatus,
 } from "./wa";
 import { monitorEvent } from "./monitor";
+import { autoCancelStaleOrders } from "./order-maintenance";
 import { emitRiskEvents, scanRiskSignals } from "./detect-risk";
 import { rankProducts } from "./fuzzy";
 import { buildServicePriceContext, fetchServiceStatus } from "./service-pricelist";
@@ -580,6 +581,41 @@ const NOISE_KW_RE =
 
 // 04 Sep 2026: cooldown sinyal restock per customer (30 menit) — hindari banjir Telegram.
 const productMissingCooldown = new Map<string, number>();
+
+// 30 Okt 2026 (perintah Kapten): teks aneh/salah ketik ("fwef", keyboard mash)
+// TIDAK dicari di katalog & TIDAK dicatat product_missing — cukup dibalas singkat.
+const TYPO_ALLOWLIST = new Set([
+  "lcd", "led", "ssd", "hdd", "usb", "sim", "mic", "bt", "otg", "hd", "sd", "tv", "pc", "hp", "cs",
+  "cod", "qris", "qr", "wa", "ig", "fb", "acc", "tc", "oc", "nb", "gb", "tb", "mb", "mmc", "5g", "4g",
+  "ok", "oke", "gg", "wkwk", "wkwkwk", "hehe", "hmm", "hm", "xd", "brb", "thx", "btw", "lol",
+  "idk", "omg", "diy", "kk", "bg", "sis", "bro", "bos", "min", "gan", "bu", "pak", "mas", "dek",
+  "no", "ya", "yo", "hi", "oi", "jo", "brp", "kpn", "dpt", "mks", "tks", "yg", "tdk", "bkn", "jgn",
+  "skr", "dgn", "syg", "typo", "test", "tes", "woi", "wew", "kok", "sms", "sdh", "blm", "gtw",
+  "gpp", "ygy", "kmn", "gmn", "nggk", "pdhl", "mksd", "tlg", "sbnr", "krm", "stk", "lpk",
+  "stok", "cek", "hrg", "byr", "bsk", "kmrn", "mlm", "skrg", "dlu", "klo", "klw", "ksh", "kbtl",
+  "dkt", "dpn", "blkg", "dlm", "tmn", "dst", "udh", "sdh", "mksi", "kskn",
+  "pls", "dng", "lng", "ntr", "dftr", "lmyn", "msh", "kbr",
+]);
+
+function looksLikeTypo(body: string): boolean {
+  const t = String(body ?? "").trim();
+  if (!t || t.length > 40) return false; // pesan panjang bukan salah ketik
+  const letters = t.replace(/[^a-z]/gi, "").toLowerCase();
+  if (letters.length < 3) return false; // sangat pendek (jo, ok, 5k) bukan typo
+  if (TYPO_ALLOWLIST.has(letters)) return false;
+  if (!/[aeiou]/i.test(letters)) return true; // huruf tanpa vokal → salah ketik
+  if (/(.)\1{5,}/.test(letters)) return true; // satu huruf berulang sangat panjang
+  const vowels = (letters.match(/[aeiou]/g) ?? []).length;
+  const isCaps = letters.length >= 3 && /^[A-Z]+$/.test(t.replace(/[^A-Za-z]/g, ""));
+  const first3 = letters.slice(0, 3);
+  const first3AllConsonants = !/[aeiou]/.test(first3);
+  // Pendek + nyaris tanpa vokal + (KAPITAL semua ATAU 3 huruf awal konsonan semua)
+  // → pola ketikan asal (mis. "FWEF", "sdfgh"). Kata wajar pendek ada di allowlist.
+  if (letters.length >= 3 && letters.length <= 8 && vowels <= 1 && (isCaps || first3AllConsonants)) {
+    return true;
+  }
+  return false;
+}
 
 // 26 Okt 2026: gambar alur COD maksimal sekali per percakapan (anti-spam).
 const alurSentConvos = new Set<string>();
@@ -2261,7 +2297,7 @@ async function maybeAutoReply(
       const isNoise =
         trimmed.length < 4 ||
         /^(halo|hallo|haloo|hai|hii|p|tes|test|coba|oke|ok|okay|gan|kak|bro|min|admin|boss|assalamualaikum|selamat pagi|selamat siang|selamat sore|selamat malam|permisi|maaf|ya|y|iy|siap|makasih|terima kasih|thank you)$/i.test(trimmed);
-      if (kw.length > 0 && !findProduct(db, body) && !isNoise) {
+      if (kw.length > 0 && !findProduct(db, body) && !isNoise && !looksLikeTypo(body)) {
         // 04 Sep 2026: cooldown 30 menit per customer biar Telegram tidak banjir.
         const lastPm = productMissingCooldown.get(customerId) ?? 0;
         if (Date.now() - lastPm >= 30 * 60 * 1000) {
@@ -2361,6 +2397,24 @@ async function maybeAutoReply(
         }
         return;
       }
+    }
+
+    // 30 Okt 2026 (perintah Kapten): pesan teks aneh/typo ("fwef", keyboard mash)
+    // diabaikan dari pencarian produk & AI — cukup dibalas singkat & konsisten.
+    if (looksLikeTypo(body)) {
+      const typoReply = "kak sepertinya salah ketik 😊";
+      logAutoReply("typo-reply", convoId, body, deviceId);
+      const readyT = await waitForDeviceConnected(deviceId, 5000);
+      if (readyT) {
+        const sentT = await sendTextMessage(deviceId, fromJid, typoReply);
+        if (sentT) {
+          persistOutMessage(db, convoId, typoReply, String(agent.name ?? "AI"), deviceId, "text", String(agent.id ?? ""));
+          db.prepare(
+            `UPDATE conversations SET last_message = ?, last_message_at = ?, status = 'replied' WHERE id = ?`
+          ).run(typoReply, new Date().toISOString(), convoId);
+        }
+      }
+      return;
     }
 
     // Memori percakapan: kirim riwayat 20 pesan terakhir (tanpa pesan ini) ke AI
@@ -5173,6 +5227,14 @@ export function startOrderFollowUpScheduler(): void {
           );
         }
       }
+
+      // 2b) AUTO-CANCEL ORDER >2 HARI TANPA PENJEMPUTAN OJOL (30 Okt 2026, perintah
+      //     Kapten): status created/pending_payment yang tak kunjung dijemput kurir
+      //     otomatis batal & tampil di laman "Orderan Batal" (/orders/batal).
+      //     Order LUNAS (paid) tidak dibatalkan — hanya dicatat utk tindak lanjut admin.
+      try {
+        autoCancelStaleOrders(db);
+      } catch { /* maintenance aman */ }
 
       // 3) PEMBERSIHAN BERTAHAP (08 Sep 2026, perintah Kapten):
       //    chat pendek (≤4 pesan) nonaktif >30 hari → hapus conversation+pesan;

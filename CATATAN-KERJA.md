@@ -297,3 +297,62 @@ disimpan terpisah; setup harga jual punya pilihan cabang.
   (`ikaral.db.pre`, `icis-production.db.pre`, `marketing.env.pre`, integrity check).
 - Rollback stok: restore `ikaral.db.pre` (atau `UPDATE products SET stock=stock-5 ...`).
 - Rollback menu: revert commit + build. Rollback token: hapus baris `ApiToken` id `cm_mkt_svc_mvufrpbe`, hapus dua baris `PRODUK_SERVICE_*` dari `.env`, restart marketing-ikaral.
+
+---
+
+## 19. ORDERAN BATAL + ANTI-TYPO + HARGA SERVICE ANDROID (30 Okt 2026, perintah Kapten)
+
+Perintah Kapten dari hasil audit: (1) order menggantung >2 hari pindah otomatis ke
+laman "Orderan Batal", (2) teks aneh dibalas "kak sepertinya salah ketik",
+(3) payment gateway biarkan (slot kosong), (4) harga service Android diperbaiki.
+
+### Orderan Batal
+- Kolom baru `orders.cancelled_at` (migrasi `addColumnIfMissing` di db.ts).
+- `src/lib/order-maintenance.ts`: `autoCancelStaleOrders()` — order status
+  created/pending_payment dengan umur >2 hari & cod_state belum
+  dikirim/cod_lunas/batal → otomatis `cancelled` + `cod_state='batal'` +
+  `cancelled_at` + monitor_event `order_cancelled`. Order LUNAS (paid) yang
+  belum dijemput TIDAK dibatalkan otomatis (risiko refund) — hanya dicatat
+  monitor_event untuk tindak lanjut admin.
+- Eksekusi otomatis: (a) scheduler tick 5 menit di baileys-sockets (langkah 2b),
+  (b) lazy saat `GET /api/orders` dibuka (selalu segar di UI).
+- Laman Order (scope=active) TIDAK lagi menampilkan cancelled/refunded/expired;
+  filter "Batal" dihapus dari dropdown laman Order.
+- Laman baru `/orders/batal` (tab di layout Orders, role owner/admin): tabel
+  order batal + tombol "Pulihkan" (PATCH → created; bersihkan cancelled_at,
+  cod_state batal → menunggu_pickup).
+- `GET /api/orders?status=cancelled` dipakai laman batal; `cancelledAt` ikut
+  di-mapping (types.ts + mappers.ts).
+- PATCH orders/[id]: saat status=cancelled → sinkron cod_state='batal' +
+  cancelled_at; saat pulih dari batal → bersihkan keduanya.
+
+### Anti-teks-aneh (typo)
+- `looksLikeTypo()` di baileys-sockets: huruf tanpa vokal, huruf sama
+  berulang ≥6, atau pendek (3-8 huruf) nyaris tanpa vokal dengan pola KAPITAL
+  semua / 3 huruf awal konsonan — dengan allowlist kata pendek wajar (stok,
+  cek, lcd, brp, sdh, dst) supaya tidak salah tangkap.
+- Pesan typo → balasan tetap "kak sepertinya salah ketik 😊" TANPA panggil AI
+  dan TANPA catat product_missing (sinyal restock dibersihkan dari noise).
+
+### Harga Service Android (ICIS produk.ikaral.id)
+- Akar masalah: `ServicePrice` platform=ANDROID di ICIS hanya 49 baris
+  diagnosis TANPA harga. Harga sparepart Android sebenarnya ada di
+  `MasterItem` (kategori LCD+TS/INCELL/FLEXI/BOARD CON TC/BATT/GLASS+OCA/
+  HOUSING ANDROID, dll — 10.808 baris).
+- Fix di ICIS `public.controller.ts` (`getServicePrices`): platform ANDROID
+  kini menggabung sparepart berharga dari MasterItem (filter kategori
+  sparepart Android, kecuali Apple/aksesoris/tools/nama junk) + 49 template
+  diagnosis. Cache memori 5 menit. Commit ICIS `822b0b2`.
+- Hasil: `/api/v1/public/pricelist/ANDROID` = 6.019 baris (5.970 berharga
+  dari master + 49 diagnosis). Apple TIDAK berubah (tetap service.ikaral.id).
+
+### Verifikasi
+- Build + restart 6 service marketing + icis-backend (PM2): semua active,
+  HTTP 200, 0 error, 9/9 device connected.
+- Uji: order INV-202610-00010 (28 Okt) otomatis batal saat GET /api/orders;
+  pulihkan & batal manual via PATCH berfungsi; halaman Pricelist Service
+  Android menampilkan harga (5.970 item).
+- Backup: `/root/backups/marketing-20261030-084948/` (DB+src+env),
+  `/root/backups/icis-android-pricelist-20261030-090419/` (src+DB+dist).
+- Rollback marketing: stop 6 service → restore backup → build → start.
+- Rollback ICIS: `git revert 822b0b2` → `npm run build` → `pm2 restart icis-backend`.

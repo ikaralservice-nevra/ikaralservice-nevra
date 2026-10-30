@@ -142,7 +142,6 @@ export default function OrdersPage() {
           <option value="all">Semua Status (aktif)</option>
           <option value="created">Baru</option>
           <option value="pending_payment">Menunggu Bayar</option>
-          <option value="cancelled">Batal</option>
         </Select>
         <a href="/sales" className="shrink-0">
           <Button variant="outline" className="w-full">🛒 Lihat Penjualan →</Button>

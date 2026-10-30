@@ -50,7 +50,8 @@ export type MonitorEventType =
   | "booking_kupon"
   | "cs_handoff"
   | "new_incoming"
-  | "device_offline";
+  | "device_offline"
+  | "order_cancelled";
 
 export function monitorEvent(
   type: MonitorEventType,

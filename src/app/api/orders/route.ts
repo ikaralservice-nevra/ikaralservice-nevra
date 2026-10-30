@@ -3,6 +3,7 @@ import { requireAuth } from "@/lib/auth";
 import { initDb } from "@/lib/init";
 import { getDb, nowIso } from "@/lib/db";
 import { mapOrder } from "@/lib/mappers";
+import { autoCancelStaleOrders } from "@/lib/order-maintenance";
 import type { OrderItem } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -12,6 +13,9 @@ export async function GET(req: NextRequest) {
   const __auth = requireAuth(req);
   if (!__auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const db = getDb();
+  // 30 Okt 2026 (perintah Kapten): order >2 hari tanpa penjemputan OJOL
+  // otomatis dipindah ke laman "Orderan Batal" (status cancelled).
+  autoCancelStaleOrders(db);
   const { searchParams } = new URL(req.url);
   const q = searchParams.get("q")?.trim() ?? "";
   const status = searchParams.get("status")?.trim() ?? "";
@@ -37,7 +41,9 @@ export async function GET(req: NextRequest) {
   // vs Penjualan (transaksi/omset). scope=active|transacted.
   const scope = searchParams.get("scope")?.trim() ?? "";
   if (scope === "active") {
-    sql += ` AND o.status NOT IN ('paid','shipped','completed')`;
+    // 30 Okt 2026 (perintah Kapten): order batal/refund/kedaluwarsa TIDAK tampil
+    // di laman Order — pindah ke laman khusus /orders/batal.
+    sql += ` AND o.status NOT IN ('paid','shipped','completed','cancelled','refunded','expired')`;
   } else if (scope === "transacted") {
     sql += ` AND o.status IN ('paid','shipped','completed')`;
   }

@@ -155,6 +155,7 @@ export function mapOrder(r: Row): Order {
     createdAt: s(r.created_at),
     paidAt: r.paid_at ? s(r.paid_at) : null,
     expiredAt: r.expired_at ? s(r.expired_at) : null,
+    cancelledAt: r.cancelled_at ? s(r.cancelled_at) : null,
   };
 }
 

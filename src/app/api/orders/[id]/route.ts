@@ -60,6 +60,24 @@ export async function PATCH(
 
   db.prepare(`UPDATE orders SET status = ?, paid_at = ? WHERE id = ?`).run(status, paidAt, id);
 
+  // 30 Okt 2026 (perintah Kapten): sinkronkan cod_state + waktu batal dengan
+  // laman "Orderan Batal". Batal → cod_state 'batal' + cancelled_at tercatat;
+  // pulihkan (dari batal ke aktif) → bersihkan cancelled_at + kembalikan alur COD.
+  if (status === "cancelled") {
+    db.prepare(
+      `UPDATE orders SET cod_state = 'batal', cancelled_at = COALESCE(cancelled_at, ?) WHERE id = ?`
+    ).run(new Date().toISOString(), id);
+  } else if (
+    (status === "created" || status === "pending_payment") &&
+    String(existing.status) === "cancelled"
+  ) {
+    db.prepare(
+      `UPDATE orders SET cancelled_at = NULL,
+        cod_state = CASE WHEN cod_state = 'batal' THEN 'menunggu_pickup' ELSE cod_state END
+       WHERE id = ?`
+    ).run(id);
+  }
+
   // Bot Telegram: transaksi deal (uang masuk) — saat admin tandai paid.
   // 12 Okt 2026 (perintah Kapten): log penjualan mencantumkan nama AI agent penjual.
   if (status === "paid" && !wasPaid) {

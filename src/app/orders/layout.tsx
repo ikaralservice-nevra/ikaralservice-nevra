@@ -11,6 +11,7 @@ import { cn } from "@/lib/utils";
 
 const TABS: { href: string; label: string; roles?: string[] }[] = [
   { href: "/orders", label: "🛒 Order Produk" },
+  { href: "/orders/batal", label: "🚫 Orderan Batal", roles: ["owner", "admin"] },
   { href: "/orders/booking", label: "🎟️ Booking Service", roles: ["owner", "admin", "teknisi"] },
   { href: "/orders/komplain", label: "🧾 Komplain", roles: ["owner", "admin", "teknisi"] },
   { href: "/orders/home-service", label: "🚗 Home Service", roles: ["owner", "admin", "teknisi"] },
