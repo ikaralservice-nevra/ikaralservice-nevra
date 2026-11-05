@@ -344,6 +344,22 @@ export function ensureSchema() {
   // untuk device ini (pesan tetap masuk inbox, hanya balasan AI yang berhenti).
   addColumnIfMissing(conn, "devices", "ai_paused", "ai_paused INTEGER NOT NULL DEFAULT 0");
 
+  // 01 Nov 2026: cache kontak phonebook WA per device (isi dari event
+  // contacts.upsert saat koneksi — roster penuh dikirim WhatsApp tiap fresh connect).
+  conn.exec(`
+    CREATE TABLE IF NOT EXISTS wa_contacts (
+      device_id TEXT NOT NULL,
+      jid TEXT NOT NULL,
+      name TEXT NOT NULL DEFAULT '',
+      notify TEXT NOT NULL DEFAULT '',
+      saved INTEGER NOT NULL DEFAULT 0,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      PRIMARY KEY (device_id, jid)
+    );
+  `);
+  conn.exec(`CREATE INDEX IF NOT EXISTS idx_wa_contacts_device ON wa_contacts (device_id, last_seen_at);`);
+
   // Multi-nomor support (21 Agu 2026): setiap percakapan/pesan/broadcast
   // diikat ke device (nomor WA) asalnya agar nomor berbeda tidak campur.
   addColumnIfMissing(conn, "conversations", "device_id", "device_id TEXT NOT NULL DEFAULT ''");

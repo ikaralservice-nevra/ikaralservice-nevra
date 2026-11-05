@@ -162,19 +162,53 @@ async function appSend(convoId, text) {
   } catch (e) { return { ok: false, error: e.message }; }
 }
 
-/** Ikon + label kanal dari payload event (IG vs WA). */
+/** Kode cabang ringkas utk label alert (perintah Kapten 1 Nov 2026):
+ *  Palu → PLU, Tondano/Manado → TDC, selain itu inisial 3 huruf. */
+function storeCode(dev) {
+  const s = String((dev && dev.store) || "").toLowerCase().trim();
+  if (!s) return "";
+  if (s.includes("palu")) return "PLU";
+  if (s.includes("tondano")) return "TDC";
+  if (s.includes("manado")) return "MDC";
+  if (s.includes("pusat") || s.includes("admin")) return "PUS";
+  return s.replace(/[^a-z0-9]/g, "").slice(0, 3).toUpperCase();
+}
+
+/** Ikon + label kanal + kode cabang dari payload event.
+ *  1 Nov 2026 (perintah Kapten): label memuat cabang → "DM IG PLU", "DM IG TDC",
+ *  "DM WA PLU", dst. Supaya sekali lihat langsung tahu kanal & toko asalnya. */
 function channelInfo(db, payloadText) {
   try {
     const p = JSON.parse(String(payloadText || "{}"));
-    if (p.channel === "instagram") return { icon: "\u{1F4F8}", label: "IG" };
-    if (p.channel === "messenger") return { icon: "\u{1F4AC}", label: "Messenger" };
+    let chan = "";
+    let dev = null;
+    if (p.channel === "instagram") chan = "IG";
+    else if (p.channel === "messenger") chan = "MSG";
     if (p.deviceId) {
-      const d = db.prepare(`SELECT connection_type FROM devices WHERE id = ?`).get(String(p.deviceId));
-      if (String(d?.connection_type || "") === "instagram") return { icon: "\u{1F4F8}", label: "IG" };
-      return { icon: "\u{1F4AC}", label: "WA" };
+      dev = db.prepare(`SELECT connection_type, store FROM devices WHERE id = ?`).get(String(p.deviceId));
+      if (!chan) chan = String(dev?.connection_type || "") === "instagram" ? "IG" : "WA";
     }
+    const icon = chan === "IG" ? "\u{1F4F8}" : chan === "WA" ? "\u{1F4F1}" : chan ? "\u{1F4AC}" : "\u{1F4CC}";
+    const code = storeCode(dev);
+    return { icon, label: chan ? `DM ${chan}${code ? ` ${code}` : ""}` : "", store: String(dev?.store || "").trim(), conn: String(dev?.connection_type || "") };
   } catch { /* payload lama */ }
-  return { icon: "\u{1F4CC}", label: "" };
+  return { icon: "\u{1F4CC}", label: "", store: "" };
+}
+
+/** Format alert PESAN MASUK (1 Nov 2026, perintah Kapten):
+ *  "DM IG PLU/TDC" / "DM WA PLU/TDC" + nama & nomor pengirim + cabang & nomor tujuan. */
+function incomingAlertText(db, r, di) {
+  const ci = channelInfo(db, String(r.payload ?? "{}"));
+  let p = {};
+  try { p = JSON.parse(String(r.payload ?? "{}")); } catch { /* payload lama */ }
+  const who = String(p.name || "").trim();
+  const num = String(p.wa || "").trim();
+  const ident = [who ? `<b>${who}</b>` : "", num ? `+${num}` : ""].filter(Boolean).join(" · ");
+  const snip = String(p.body || r.detail || "").replace(/\s+/g, " ").slice(0, 300);
+  const store = String((di && di.cabang) || ci.store || "—");
+  // Nomor tujuan hanya relevan utk WA; akun IG cukup nama store.
+  const ke = di && di.number && ci.conn !== "instagram" ? ` · +${di.number}` : "";
+  return `${ci.icon} <b>${ci.label || "DM"}</b>${ident ? ` · dari ${ident}` : ""}\n💬 ${snip}\n🏪 ${store}${ke}\n🕐 ${String(r.created_at)}`;
 }
 
 const LEAD_EMOJI = /^[\s\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}\u{2190}-\u{21FF}]+\s*/u;
@@ -211,7 +245,8 @@ async function pollIgInbox() {
       return;
     }
     const rows = db.prepare(`
-      SELECT m.rowid AS rid, m.conversation_id AS cid, m.body, m.kind, m.created_at, c.name AS cust
+      SELECT m.rowid AS rid, m.conversation_id AS cid, m.body, m.kind, m.created_at, c.name AS cust,
+             d.store AS store, d.number AS devnum
       FROM messages m
       JOIN conversations conv ON conv.id = m.conversation_id
       JOIN customers c ON c.id = conv.customer_id
@@ -223,7 +258,10 @@ async function pollIgInbox() {
       maxRid = Math.max(maxRid, Number(r.rid));
       const kindTxt = String(r.kind) === "image" ? "[Foto]" : String(r.kind) === "document" ? "[Lampiran]" : "";
       const bodyTxt = String(r.body || "").trim() || kindTxt || "[Media]";
-      const text = `\u{1F4F8} <b>IG DM</b> \u00b7 dari <b>${String(r.cust)}</b>\n\u{1F4AC} ${bodyTxt.slice(0, 300)}\n\u{1F550} ${String(r.created_at)}\n\n\u21A9\uFE0F <i>Balas pesan ini untuk membalas ke IG, atau /balas ${r.cid} &lt;teks&gt;</i>`;
+      // 1 Nov 2026 (perintah Kapten): label + cabang → "DM IG TDC" / "DM IG PLU".
+      const code = storeCode({ store: String(r.store || "") });
+      const label = `DM IG${code ? ` ${code}` : ""}`;
+      const text = `\u{1F4F8} <b>${label}</b> \u00b7 dari <b>${String(r.cust)}</b>\n\u{1F4AC} ${bodyTxt.slice(0, 300)}\n\u{1F3EA} ${String(r.store || "—")}\n\u{1F550} ${String(r.created_at)}\n\n\u21A9\uFE0F <i>Balas pesan ini untuk membalas ke IG, atau /balas ${r.cid} &lt;teks&gt;</i>`;
       const mid = await sendMsgRet(ADMIN_CHAT_ID, text);
       await sendWife(text);
       mapTgToConvo(mid, String(r.cid));
@@ -445,7 +483,9 @@ async function pollEvents() {
         icon = ci.icon;
         if (ci.label) chanLine = `\n🔖 ${ci.label}`;
       }
-      const text = `${icon} <b>${stripLeadingEmoji(String(r.title))}</b>\n${String(r.detail || "")}${cabangLine}${chanLine}\n🕐 ${String(r.created_at)}`;
+      const text = String(r.type) === "new_incoming"
+        ? incomingAlertText(db, r, di)
+        : `${icon} <b>${stripLeadingEmoji(String(r.title))}</b>\n${String(r.detail || "")}${cabangLine}${chanLine}\n🕐 ${String(r.created_at)}`;
       const ok = CAPTAIN_ONLY_TYPES.has(String(r.type))
         ? await sendMsg(ADMIN_CHAT_ID, text)
         : await broadcast(text);

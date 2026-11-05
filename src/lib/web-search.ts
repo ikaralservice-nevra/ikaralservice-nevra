@@ -46,10 +46,22 @@ function isEducationQuery(body: string): boolean {
   );
 }
 
+function isPriceSourcingQuery(body: string): boolean {
+  // 1 Nov 2026 (perintah Kapten): rumus harga Android butuh harga part & nilai
+  // second HARI INI dari internet. Hanya untuk perangkat NON-Apple / nilai second,
+  // karena harga Apple tetap dari pricelist resmi service.ikaral.id.
+  const b = String(body);
+  const android = /(oppo|vivo|xiaomi|redmi|poco|samsung|realme|infinix|tecno|itel|huawei|honor|nokia|pixel|oneplus|motorola|asus|android)/i.test(b);
+  const partOrPrice = /(harga|berapa|biaya|estimasi|part|sparepart|lcd|layar|touchscreen|baterai|batre|kamera|flex|konektor|mesin|board|ic\b|mati total|mati|bootloop)/i.test(b);
+  const second = /(nilai second|harga second|harga bekas|harga hp bekas|jual rusak|harga rusak)/i.test(b);
+  return second || (android && partOrPrice);
+}
+
 /** Ambil hasil pencarian & ringkas jadi blok teks utk prompt (tanpa link wajib). */
 export async function searchKnowledge(body: string): Promise<string> {
   if (!isKnowledgeSearchEnabled()) return "";
-  if (!isEducationQuery(body)) return "";
+  const priceMode = isPriceSourcingQuery(body);
+  if (!priceMode && !isEducationQuery(body)) return "";
   const base = baseSearchUrl();
   if (!base) return "";
   const q = String(body).trim().slice(0, 160);
@@ -71,7 +83,9 @@ export async function searchKnowledge(body: string): Promise<string> {
       .slice(0, 5);
     if (!lines.length) return "";
     return (
-      `REFERENSI EKSTERNAL (dari pencarian internet — untuk EDUKASI penyebab kerusakan, JANGAN sebut sebagai kutipan/website, JANGAN beri link, JANGAN pakai utk harga):\n` +
+      (priceMode
+        ? `REFERENSI HARGA EKSTERNAL (hasil pencarian internet HARI INI — BUKAN harga resmi IKARAL; pakai hanya untuk estimasi harga part HP Android & nilai second pada rumus harga; JANGAN beri link, JANGAN sebut website, angka wajib disebut estimasi & dikonfirmasi teknisi):\n`
+        : `REFERENSI EKSTERNAL (dari pencarian internet — untuk EDUKASI penyebab kerusakan, JANGAN sebut sebagai kutipan/website, JANGAN beri link, JANGAN pakai utk harga):\n`) +
       lines.join("\n")
     );
   } catch {

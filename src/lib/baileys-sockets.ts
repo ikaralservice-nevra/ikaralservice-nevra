@@ -178,6 +178,34 @@ export async function startQrSession(deviceId: string): Promise<string | null> {
 
   sock.ev.on("creds.update", auth.saveCreds);
 
+  // 01 Nov 2026 (perintah Kapten): simpan kontak phonebook WA yang dikirim
+  // WhatsApp lewat event contacts.upsert (roster penuh saat fresh connect).
+  // Dipakai untuk ekspor kontak per device (nomor Tondano ±4.000 kontak).
+  const cacheContact = (items: { id?: string; name?: string; notify?: string }[]) => {
+    if (!items || items.length === 0) return;
+    try {
+      const cdb = getDb();
+      const now = new Date().toISOString();
+      const up = cdb.prepare(
+        `INSERT INTO wa_contacts (device_id, jid, name, notify, saved, first_seen_at, last_seen_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?)
+         ON CONFLICT(device_id, jid) DO UPDATE SET
+           name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE wa_contacts.name END,
+           notify = CASE WHEN excluded.notify <> '' THEN excluded.notify ELSE wa_contacts.notify END,
+           last_seen_at = excluded.last_seen_at`
+      );
+      for (const c of items) {
+        const jid = String(c.id || "");
+        if (!jid || jid.includes("@g.us") || jid.includes("@broadcast") || jid.includes("@lid")) continue;
+        up.run(deviceId, jid, String(c.name || "").slice(0, 120), String(c.notify || "").slice(0, 120), now, now);
+      }
+    } catch (e) {
+      console.log(JSON.stringify({ level: 40, time: new Date().toISOString(), class: "waContacts", action: "upsert", err: String(e) }));
+    }
+  };
+  sock.ev.on("contacts.upsert", cacheContact);
+  sock.ev.on("contacts.update", cacheContact);
+
   sock.ev.on("connection.update", async (update) => {
     const { connection, lastDisconnect, qr } = update;
     if (qr) {
@@ -1692,8 +1720,13 @@ async function maybeAutoReply(
         }
         return acts.includes("buat_order") || acts.includes("create_order");
       };
+      // 1 Nov 2026 (perintah Kapten): part Apple (LCD/layar/baterai/kamera/flex dll)
+      // TIDAK dijual — "ada LCD iPhone 11 Pro Max" adalah permintaan SERVICE,
+      // wajib ditangani iKiko (harga ganti part + jasa), BUKAN dilempar ke sales.
+      const appleDevice = /(iphone|ipad|macbook|apple\s?watch|iwatch|\bip\s?\d{1,2}\b)/i.test(body);
+      const applePart = /(lcd|layar|touchscreen|touch\s?screen|baterai|batre|battery|kamera|flex|konektor|housing|back\s?glass|speaker|buzzer|tombol|home\s?button)/i.test(body);
       const buy = /(beli|order|pesan|harga|berapa|stok|ready|ongkir|cara.bayar|katalog|sparepart.*(harga|beli)|baterai.*(harga|beli)|lcd.*(harga|beli))/i.test(body);
-      const svc = /(service|rusak|ganti|komplain|marah|garansi|tracking|nota service|kapan selesai|gejala|mati total|tidak nyala|layar pecah|baterai boros|macet|kena air|refund|proses)/i.test(body);
+      const svc = /(service|rusak|ganti|komplain|marah|garansi|tracking|nota service|kapan selesai|gejala|mati total|tidak nyala|layar pecah|baterai boros|macet|kena air|refund|proses)/i.test(body) || (appleDevice && applePart);
       const sales = matching.find(canOrder) as Record<string, unknown> | undefined;
       const cs = matching.find((a) => !canOrder(a)) as Record<string, unknown> | undefined;
       if (buy && !svc && sales) agent = sales;
@@ -4180,7 +4213,7 @@ Jika pelanggan jelas ingin MEMBELI, nama produk persis ada di data stok internal
     // 30 Agu 2026: agent CS (tanpa aksi buat_order) TIDAK boleh dapat blok
     // gaya SALES/ORDER — dulu di-inject ke SEMUA agent & merusak persona iKiko.
     parts.push(
-      `Customer saat ini: ${customerName}. PERAN CS (WAJIB — 30 Agu 2026): kamu CUSTOMER SERVICE murni, BUKAN sales. Fokus: layani pertanyaan service/perbaikan, komplain, tracking/status service, garansi. JANGAN menawarkan produk/sparepart/aksesoris untuk dijual, JANGAN menyebut harga jual produk utuh, JANGAN menulis baris ORDER/GAMBAR/ALAMAT, JANGAN minta transfer/pembayaran. Kalau customer ingin beli sparepart/produk, arahkan dengan sopan ke admin penjualan sesuai aturan handoff yang ada di knowledge kamu. LOKASI TOKO (26 Okt 2026): kalau customer minta alamat/arah/lokasi toko, kirim alamat dan link Google Maps toko dari konteks LINE WA INI (jangan mengarang link lain).`
+      `Customer saat ini: ${customerName}. PERAN CS (WAJIB — 30 Agu 2026): kamu CUSTOMER SERVICE murni, BUKAN sales. Fokus: layani pertanyaan service/perbaikan, komplain, tracking/status service, garansi. JANGAN menawarkan produk/sparepart/aksesoris untuk dijual, JANGAN menyebut harga jual produk utuh, JANGAN menulis baris ORDER/GAMBAR/ALAMAT, JANGAN minta transfer/pembayaran. PART APPLE TIDAK DIJUAL (perintah Kapten 1 Nov 2026): iKARAL tidak menjual LCD/baterai/kamera/flex/housing iPhone, iPad, MacBook, Apple Watch — yang dijual adalah JASA SERVICE + PEMASANGAN. Pertanyaan seperti "ada LCD iPhone 11 Pro Max?" adalah permintaan SERVICE: jawab dengan estimasi harga ganti (part + jasa pasang, 2–3 tier) dari DAFTAR HARGA SERVICE IKARAL di konteks dan tawarkan booking — JANGAN alihkan ke admin penjualan. Hanya pembelian AKSESORIS (case, tempered glass, charger, kabel) atau sparepart ANDROID yang dialihkan ke admin penjualan sesuai aturan handoff di knowledge kamu. LOKASI TOKO (26 Okt 2026): kalau customer minta alamat/arah/lokasi toko, kirim alamat dan link Google Maps toko dari konteks LINE WA INI (jangan mengarang link lain).`
     );
   }
   return parts.join("\n\n");
