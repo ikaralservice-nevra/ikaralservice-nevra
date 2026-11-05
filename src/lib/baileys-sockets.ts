@@ -623,11 +623,16 @@ const TYPO_ALLOWLIST = new Set([
   "stok", "cek", "hrg", "byr", "bsk", "kmrn", "mlm", "skrg", "dlu", "klo", "klw", "ksh", "kbtl",
   "dkt", "dpn", "blkg", "dlm", "tmn", "dst", "udh", "sdh", "mksi", "kskn",
   "pls", "dng", "lng", "ntr", "dftr", "lmyn", "msh", "kbr",
+  // 5 Nov 2026 (perintah Kapten): satuan jumlah belanja JANGAN dianggap typo
+  "pcs", "pck", "pc", "biji", "buah", "unit", "pasang", "box", "dus", "lusin",
 ]);
 
 function looksLikeTypo(body: string): boolean {
   const t = String(body ?? "").trim();
   if (!t || t.length > 40) return false; // pesan panjang bukan salah ketik
+  // 5 Nov 2026 (perintah Kapten): angka + satuan ("1 pcs", "2 biji", "5 unit") =
+  // jawaban jumlah yang valid — JANGAN dianggap salah ketik.
+  if (/^\d{1,3}\s*[a-z]{2,6}$/i.test(t)) return false;
   const letters = t.replace(/[^a-z]/gi, "").toLowerCase();
   if (letters.length < 3) return false; // sangat pendek (jo, ok, 5k) bukan typo
   if (TYPO_ALLOWLIST.has(letters)) return false;
@@ -2496,7 +2501,35 @@ async function maybeAutoReply(
           .slice(0, 5)
           .map((r) => String(r.body ?? ""));
         const produkCtx = await buildProdukPriceContext(body, recentCustomerBodies);
-        if (produkCtx) extraContext += "\n\n" + produkCtx;
+        if (produkCtx) {
+          extraContext +=
+            "\n\n" + produkCtx +
+            "\n\n[WAJIB GAMBAR — perintah Kapten 5 Nov 2026] Setiap kali kamu menyebut/menawarkan produk spesifik di balasanmu, SERTAKAN baris GAMBAR: <nama produk persis dari data> di balasan yang sama — kecuali foto produk itu sudah terkirim di percakapan ini. Foto adalah alat closing terkuat; jangan menawarkan produk tanpa foto bila fotonya tersedia.";
+        } else {
+          // Fallback katalog lokal (mis. API ICIS gagal/slow) — jangan biarkan agent
+          // tanpa data produk lalu mengarang status/harga atau janji "cek admin".
+          try {
+            const localRows = db
+              .prepare(
+                `SELECT id, name, brand, price, stock, unit, category, variant_group
+                 FROM products
+                 WHERE active = 1 AND image IS NOT NULL AND image <> ''
+                 ORDER BY sold DESC, name`
+              )
+              .all() as unknown as import("./fuzzy").ProductRow[];
+            const filtered = localRows.filter((p) => !isAppleRepairPart(String(p.name ?? "")));
+            const ranked = rankProducts(filtered, body);
+            const picked = ranked.slice(0, 15).map((r) => r.product);
+            if (picked.length) {
+              extraContext +=
+                "\n\nKatalog produk (fallback toko — jawab harga/stok HANYA dari daftar ini, JANGAN mengarang, JANGAN bilang akan cek ke admin):\n" +
+                picked
+                  .map((p) => `- ${p.name}${(p as { brand?: string }).brand ? ` [${(p as { brand?: string }).brand}]` : ""} — Rp${p.price}/${p.unit || "pcs"} (stok: ${p.stock})`)
+                  .join("\n") +
+                "\n\n[WAJIB GAMBAR — perintah Kapten 5 Nov 2026] Setiap kali menyebut/menawarkan produk spesifik, sertakan baris GAMBAR: <nama produk persis dari data> di balasan yang sama — kecuali fotonya sudah terkirim di percakapan ini.";
+            }
+          } catch { /* fallback opsional */ }
+        }
       } catch { /* harga produk opsional */ }
     }
     // 09 Okt 2026: memory harga customer (riwayat nego/deal) → dasar penilaian nego.
@@ -3596,7 +3629,8 @@ export function buildExtraContext(
     lines.push(
       "Tidak ada produk yang COCOK ditemukan untuk pesan ini. JANGAN menyebut harga apa pun, " +
       "JANGAN MENGARANG status stok ('kosong', 'tidak tersedia', 'habis', 'belum masuk') — kamu TIDAK tahu data itu. " +
-      "Jawab jujur: 'Sebentar ya kak, saya cek dulu ke admin,' lalu arahkan ke admin. " +
+      "Minta customer konfirmasi tipe/model barang yang lebih lengkap ATAU kirim foto barangnya. " +
+      "JANGAN PERNAH bilang akan 'cek/konfirmasi/tanya ke admin' — tawarkan bantuan konkret atau minta detail barang. " +
       "JANGAN sekali-kali mengarang jawaban tentang ketersediaan produk."
     );
   }

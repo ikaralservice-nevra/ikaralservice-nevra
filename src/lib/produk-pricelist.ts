@@ -181,7 +181,13 @@ function produkQueries(texts: string[]): string[] {
     const s = q.trim();
     if (s && !out.includes(s) && out.length < 7) out.push(s);
   };
-  for (const raw of texts) {
+  for (const raw0 of texts) {
+    // 5 Nov 2026 (perintah Kapten): normalisasi frasa "tipe c/type c/port c"
+    // → "usb-c" supaya pencarian API ICIS menemukan kabel/charger USB-C
+    // (sebelumnya "tipe c" dipecah jadi "tipe"+"c" dan hasilnya kosong).
+    const raw = String(raw0 ?? "")
+      .replace(/\b(?:tipe|type|kepala|colokan|port|slot)\s*c\b/gi, "usb-c")
+      .replace(/\bc\s*type\b/gi, "usb-c");
     const words = String(raw ?? "")
       .toLowerCase()
       .replace(/[^a-z0-9\s]/g, " ")

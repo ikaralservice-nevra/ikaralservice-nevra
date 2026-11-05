@@ -128,10 +128,16 @@ export function scoreProductTokens(name: string, category: string, tokens: strin
 
 /** Ranking produk in-memory (sudah difilter scope) terhadap query. */
 export function rankProducts(products: ProductRow[], query: string): RankedProduct[] {
-  const tokens = [...new Set(normalizeTokens(query))];
-  const patterns = [...new Set(extractModelPatterns(query))];
+  // 5 Nov 2026 (perintah Kapten): normalisasi frasa "tipe c/type c/port c" →
+  // "usb-c" supaya katalog lokal ikut menemukan kabel/charger USB-C
+  // (sebelumnya "tipe c" pecah jadi "tipe" + "c" dan hasilnya kosong).
+  const q = String(query ?? "")
+    .replace(/\b(?:tipe|type|kepala|colokan|port|slot)\s*c\b/gi, "usb-c")
+    .replace(/\bc\s*type\b/gi, "usb-c");
+  const tokens = [...new Set(normalizeTokens(q))];
+  const patterns = [...new Set(extractModelPatterns(q))];
   const skuSet = new Set(tokens.map((t) => t.toLowerCase()));
-  const rawLower = String(query).toLowerCase();
+  const rawLower = q.toLowerCase();
   if (!tokens.length && !patterns.length) return [];
   return products
     .map((p) => {
