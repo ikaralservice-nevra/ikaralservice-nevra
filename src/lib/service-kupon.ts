@@ -233,3 +233,25 @@ export async function buildServiceKuponPng(input: ServiceKuponInput): Promise<Bu
     .png({ compressionLevel: 9, adaptiveFiltering: true, palette: true, quality: 95, effort: 7 })
     .toBuffer();
 }
+
+/** Render the same verified coupon artwork as a customer-downloadable PDF. */
+export async function buildServiceKuponPdf(input: ServiceKuponInput): Promise<Buffer> {
+  const png = await buildServiceKuponPng(input);
+  const PDFDocument = (await import("pdfkit")).default;
+  const width = 842;
+  const height = 595;
+  const doc = new PDFDocument({
+    size: [width, height],
+    margin: 0,
+    info: { Title: `Kupon Booking Service ${String(input.code || "").slice(0, 40)}` },
+  });
+  const chunks: Buffer[] = [];
+  doc.on("data", (chunk: Buffer) => chunks.push(chunk));
+  const done = new Promise<Buffer>((resolve, reject) => {
+    doc.on("end", () => resolve(Buffer.concat(chunks)));
+    doc.on("error", reject);
+  });
+  doc.image(png, 0, 0, { width, height });
+  doc.end();
+  return done;
+}

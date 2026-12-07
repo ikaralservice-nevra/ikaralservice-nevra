@@ -8,6 +8,11 @@ import type { AiAgentConfig } from "@/lib/types";
 import { encryptSecret } from "@/lib/crypto";
 import { randomUUID } from "node:crypto";
 
+// 4 Des 2026 (perintah Kapten): setiap simpan -> isi lama otomatis masuk riwayat versi (bisa dikembalikan).
+const { snapshotAgent } = require("../../../../lib/agent-versions.cjs") as {
+  snapshotAgent: (db: unknown, agentId: string, meta?: { by?: string; source?: string; note?: string }) => number | null;
+};
+
 export const dynamic = "force-dynamic";
 
 function stringify(value: unknown): string {
@@ -91,6 +96,9 @@ export async function PATCH(
   if (generatedApiKey && !/^ik_[A-Za-z0-9_-]{16,}$/.test(generatedApiKey)) {
     return NextResponse.json({ error: "Format API key agent tidak valid" }, { status: 400 });
   }
+  try {
+    snapshotAgent(db, id, { by: String(__auth.userId), source: "dashboard", note: "simpan dari dashboard" });
+  } catch { /* riwayat tidak boleh menggagalkan penyimpanan */ }
   db.prepare(
     `UPDATE ai_agents SET
       name = ?, description = ?, tone = ?, language = ?, model = ?,
@@ -196,6 +204,9 @@ export async function DELETE(
   if (!existing) {
     return NextResponse.json({ error: "AI Agent tidak ditemukan" }, { status: 404 });
   }
+  try {
+    snapshotAgent(db, id, { by: String(__auth.userId), source: "dashboard", note: "dihapus dari dashboard" });
+  } catch { /* riwayat opsional */ }
   db.prepare(`DELETE FROM ai_agent_logs WHERE agent_id = ?`).run(id);
   db.prepare(`DELETE FROM ai_agents WHERE id = ?`).run(id);
   return NextResponse.json({ ok: true });

@@ -60,6 +60,7 @@ export async function PATCH(req: NextRequest) {
     paymentWebhookSecret?: string;
     metaAppSecret?: string;
     socialAutoReplyEnabled?: boolean;
+    aiEngine?: "api" | "agent";
     metaVerifyToken?: string;
     metaPageAccessToken?: string;
     metaPageId?: string;
@@ -144,6 +145,14 @@ export async function PATCH(req: NextRequest) {
     nowIso(0, new Date().getHours(), new Date().getMinutes()),
     id
   );
+
+  // 07 Des 2026: mesin AI — API provider atau agent OpenClaw gateway.
+  if (body.aiEngine !== undefined) {
+    db.prepare(`UPDATE settings SET ai_engine = ? WHERE id = ?`).run(
+      body.aiEngine === "agent" ? "agent" : "api",
+      id
+    );
+  }
 
   // F5 (23 Agu): konfigurasi omnichannel — engine publish multi-kanal.
   if (body.omniBaseUrl !== undefined || body.omniApiToken !== undefined) {

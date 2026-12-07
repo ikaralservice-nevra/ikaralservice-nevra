@@ -57,6 +57,7 @@ export default function SettingsPage() {
     knowledgeSearchEnabled: false,
     knowledgeSearchUrl: "",
     socialAutoReplyEnabled: false,
+    aiEngine: "api" as "api" | "agent",
     metaPageId: "",
     igBusinessAccountId: "",
     tiktokClientKey: "",
@@ -98,6 +99,7 @@ export default function SettingsPage() {
           knowledgeSearchEnabled: res.settings.knowledgeSearchEnabled ?? false,
           knowledgeSearchUrl: res.settings.knowledgeSearchUrl ?? "",
           socialAutoReplyEnabled: res.settings.socialAutoReplyEnabled ?? false,
+          aiEngine: res.settings.aiEngine ?? "api",
           metaPageId: res.settings.metaPageId ?? "",
           igBusinessAccountId: res.settings.igBusinessAccountId ?? "",
           tiktokClientKey: res.settings.tiktokClientKey ?? "",
@@ -529,6 +531,57 @@ export default function SettingsPage() {
               </div>
             </div>
           </div>
+        </CardContent>
+      </Card>
+
+      {/* Mesin AI: API vs Agent gateway */}
+      <Card>
+        <CardHeader>
+          <div className="flex items-center gap-2">
+            <div className="flex h-8 w-8 items-center justify-center rounded-[8px] bg-primary-soft text-primary">
+              <Bot className="h-4 w-4" />
+            </div>
+            <div>
+              <CardTitle>Mesin AI</CardTitle>
+              <CardDescription>
+                Pilih otak yang membalas pelanggan. Nomor WhatsApp tetap sama dan tetap bisa dihandle manusia.
+              </CardDescription>
+            </div>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <button
+              type="button"
+              onClick={() => setForm({ ...form, aiEngine: "api" })}
+              className={`rounded-[10px] border p-4 text-left transition ${
+                form.aiEngine === "api" ? "border-primary bg-primary-soft" : "border-border"
+              }`}
+            >
+              <div className="text-sm font-semibold">1. Model API (sekarang)</div>
+              <p className="mt-1 text-xs text-muted">
+                OpenAI / Gemini / DeepSeek pakai API key. Respons cepat, biaya per token.
+              </p>
+            </button>
+            <button
+              type="button"
+              onClick={() => setForm({ ...form, aiEngine: "agent" })}
+              className={`rounded-[10px] border p-4 text-left transition ${
+                form.aiEngine === "agent" ? "border-primary bg-primary-soft" : "border-border"
+              }`}
+            >
+              <div className="text-sm font-semibold">2. Agent AI Gateway</div>
+              <p className="mt-1 text-xs text-muted">
+                Nevra / iKiko / ikpos dari gateway OpenClaw. Lebih murah, konsisten, WA tetap login.
+              </p>
+            </button>
+          </div>
+          {form.aiEngine === "agent" && (
+            <p className="mt-3 text-xs text-muted">
+              Aktif: sales → mkt-sales · CS → mkt-cs · komplain → mkt-complain. API key tidak dipakai
+              selama mode ini aktif, tapi tidak dihapus.
+            </p>
+          )}
         </CardContent>
       </Card>
 

@@ -30,15 +30,29 @@ const g = globalThis as {
 g.__marketingServicePriceCache ??= {};
 
 function baseUrl(): string {
-  return (process.env.PRODUK_SERVICE_API_URL || "https://produk.ikaral.id").replace(/\/+$/, "");
+  return String(process.env.PRODUK_SERVICE_API_URL || "").trim().replace(/\/+$/, "");
+}
+
+function verifiedBaseUrl(): string {
+  const base = baseUrl();
+  let host = "";
+  try { host = new URL(base).hostname.toLowerCase(); } catch {}
+  // 07 Des 2026 (perintah Kapten): sumber pricelist service yang DISETUJUI =
+  // master data service produk.ikaral.id (tab Apple & Android, API publik + token).
+  // Domain lain tetap diblokir — jangan mengalihkan diam-diam.
+  if (host !== "produk.ikaral.id") {
+    throw new Error("Pricelist service source harus produk.ikaral.id (perintah Kapten 07 Des 2026); request ke domain lain diblokir.");
+  }
+  return base;
 }
 
 async function loadPlatform(platform: Platform, force = false): Promise<ServicePriceItem[]> {
   const cached = g.__marketingServicePriceCache?.[platform];
   if (!force && cached && Date.now() - cached.at < CACHE_MS) return cached.items;
+  const sourceBase = verifiedBaseUrl();
   const token = process.env.PRODUK_SERVICE_API_TOKEN || "";
   if (!token) throw new Error("Token service pricelist belum dikonfigurasi.");
-  const res = await fetch(`${baseUrl()}/api/v1/public/pricelist/${platform}`, {
+  const res = await fetch(`${sourceBase}/api/v1/public/pricelist/${platform}`, {
     headers: { Accept: "application/json", "x-api-key": token },
     signal: AbortSignal.timeout(45_000),
   });
@@ -91,7 +105,7 @@ export async function GET(req: NextRequest) {
       count: items.length,
       total: all.length,
       updatedAt: new Date().toISOString(),
-      source: "produk.ikaral.id",
+      source: "approved pricelist feed",
       items,
     });
   } catch (e) {

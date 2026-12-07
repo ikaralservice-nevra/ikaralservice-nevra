@@ -1,5 +1,10 @@
 import { getDb } from "./db";
 import { sendTextMessage, normalizeWaNumber } from "./baileys-sockets";
+import { ORDER_STALE_AGE_MS } from "./order-maintenance";
+const { isEligiblePaymentFollowup, isEligibleThankYouFollowup } = require("./order-followup-policy.cjs") as {
+  isEligiblePaymentFollowup: (order: Record<string, unknown>, nowMs?: number) => boolean;
+  isEligibleThankYouFollowup: (order: Record<string, unknown>) => boolean;
+};
 
 /**
  * ── F4 REMINDER ENGINE (23 Agu 2026, perintah Kapten) ──
@@ -59,14 +64,15 @@ export async function runReminderLoop(): Promise<void> {
 
     // 1) Auto-create: follow-up pembayaran utk order yang menganggur > 30 menit.
     const cutoffPay = new Date(Date.now() - PAYMENT_FOLLOWUP_AFTER_MS).toISOString();
+    const cutoffStaleOrder = new Date(Date.now() - ORDER_STALE_AGE_MS).toISOString();
     const pendingOrders = db
       .prepare(
-        `SELECT id, payment_method FROM orders WHERE status IN ('created', 'pending_payment') AND created_at <= ?`
+        `SELECT id, status, payment_method, created_at FROM orders
+         WHERE status IN ('created', 'pending_payment') AND created_at <= ? AND created_at > ?`
       )
-      .all(cutoffPay) as { id: string; payment_method?: string }[];
+      .all(cutoffPay, cutoffStaleOrder) as { id: string; status: string; payment_method?: string; created_at: string }[];
     for (const o of pendingOrders) {
-      // 14 Okt 2026: order COD tidak perlu pengingat pembayaran (bayar ke kurir saat pickup).
-      if (String(o.payment_method ?? "").toLowerCase() === "cod") continue;
+      if (!isEligiblePaymentFollowup(o)) continue;
       insertReminder(o.id, "payment_followup", now);
     }
 
@@ -74,7 +80,8 @@ export async function runReminderLoop(): Promise<void> {
     const cutoffThanks = new Date(Date.now() - THANK_YOU_AFTER_MS).toISOString();
     const paidOrders = db
       .prepare(
-        `SELECT id FROM orders WHERE status = 'paid' AND paid_at IS NOT NULL AND paid_at <= ?`
+        `SELECT id FROM orders WHERE status = 'paid' AND lower(COALESCE(payment_method,'')) != 'cod'
+           AND paid_at IS NOT NULL AND paid_at <= ? AND pickup_at IS NULL`
       )
       .all(cutoffThanks) as { id: string }[];
     for (const o of paidOrders) {
@@ -95,6 +102,16 @@ export async function runReminderLoop(): Promise<void> {
           | Record<string, unknown>
           | undefined;
         if (!order) {
+          db.prepare(`UPDATE reminders SET status = 'skipped' WHERE id = ?`).run(String(r.id));
+          continue;
+        }
+        const type = String(r.type);
+        const eligible = type === "payment_followup"
+          ? isEligiblePaymentFollowup(order)
+          : type === "thank_you"
+            ? isEligibleThankYouFollowup(order)
+            : false;
+        if (!eligible) {
           db.prepare(`UPDATE reminders SET status = 'skipped' WHERE id = ?`).run(String(r.id));
           continue;
         }
@@ -119,8 +136,6 @@ export async function runReminderLoop(): Promise<void> {
         const name = String(customer.name ?? "Kak").split(" ")[0];
         const total = Number(order.total ?? 0).toLocaleString("id-ID");
         const code = String(order.code ?? "");
-        const type = String(r.type);
-
         let msg = "";
         if (type === "payment_followup") {
           msg = `Halo ${name}! 😊 Kak, pesanan *${code}* (total Rp${total}) masih menunggu pembayaran. Mau dibantu menyelesaikannya?`;
@@ -157,7 +172,7 @@ export async function runReminderLoop(): Promise<void> {
             new Date().toISOString(),
             String(r.id)
           );
-          console.log(`[reminder] ${type} terkirim ke ${String(customer.wa)} (${code})`);
+          console.log(`[reminder] sent type=${type}`);
         } else {
           // WA offline → tunda.
           db.prepare(`UPDATE reminders SET due_at = ? WHERE id = ?`).run(

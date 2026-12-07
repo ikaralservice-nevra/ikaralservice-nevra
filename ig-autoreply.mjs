@@ -22,11 +22,29 @@ import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { factGuard } from "./fact-guard.mjs";
+import { createRequire } from "node:module";
+const requireCjs = createRequire(import.meta.url);
+const POS_SVC = requireCjs("./src/lib/pos-services.cjs");
+const PROMPT_PH = requireCjs("./src/lib/prompt-placeholders.cjs");
 
 const ROOT = process.env.IKARAL_APP_ROOT || path.dirname(fileURLToPath(import.meta.url));
 const DB_PATH = path.join(ROOT, ".data", "ikaral.db");
 const LOG_FILE = path.join(ROOT, ".data", "ig-autoreply.log");
 const MEDIA_DIR = path.join(ROOT, ".data", "message-media");
+
+/** Muat env lokal bila dijalankan manual (CLI) — systemd sudah menyuntik env. */
+function loadEnvFile(file) {
+  try {
+    if (!fs.existsSync(file)) return;
+    for (const line of fs.readFileSync(file, "utf8").split("\n")) {
+      const m = line.match(/^\s*([A-Za-z0-9_]+)\s*=\s*(.*)$/);
+      if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^["']|["']$/g, "").trim();
+    }
+  } catch {}
+}
+loadEnvFile(path.join(ROOT, ".env"));
+loadEnvFile(path.join(ROOT, ".data", "ig-bridge.env"));
+loadEnvFile(path.join(ROOT, ".data", "ig-autoreply.env"));
 
 const IG_TOKEN = process.env.IG_ACCESS_TOKEN || process.env.IG_TOKEN || "";
 const IG_DEVICE_ID = process.env.IG_DEVICE_ID || "dev_ig_applepalu";
@@ -36,6 +54,10 @@ const IG_API = process.env.IG_API || "https://graph.instagram.com/v21.0";
 // token page FB → /{IG_USER_ID}/messages (multi-akun, 29 Okt 2026).
 const IG_MESSAGES_PATH = process.env.IG_MESSAGES_PATH || "/me/messages";
 const STORE = process.env.IG_STORE || "Palu";
+
+// 20 Nov 2026 (perintah Kapten): nomor WA line iKPOS — tujuan lemparan komplain
+// (template wa.me terisi otomatis: agent + cabang; iKPOS minta foto nota).
+const IKPOS_WA_NUMBER = process.env.IKPOS_WA_NUMBER || "6285211777718";
 
 const CFG = {
   enabled: String(process.env.AUTO_REPLY_ENABLED || "true") !== "false",
@@ -133,6 +155,13 @@ db.exec(`CREATE TABLE IF NOT EXISTS agent_price_items (
   active INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL
 )`);
 db.exec(`CREATE TABLE IF NOT EXISTS agent_price_cache (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '', fetched_at TEXT NOT NULL)`);
+// 15 Nov 2026: sesi percakapan per pelanggan (rotasi supaya konteks tidak berat & tidak halu).
+db.exec(`CREATE TABLE IF NOT EXISTS ig_session (
+  conversation_id TEXT PRIMARY KEY, session_no INTEGER NOT NULL DEFAULT 1,
+  started_at TEXT NOT NULL, msg_count INTEGER NOT NULL DEFAULT 0,
+  last_msg_at TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+  summary_at TEXT, rotate_reason TEXT NOT NULL DEFAULT ''
+)`);
 
 /* ─────────────────────── 8 Okt 2026: MESIN WA-MIRROR ───────────────────────
  * Perintah Kapten: DM IG harus se-natural balasan WhatsApp. Rahasia WA:
@@ -142,10 +171,20 @@ db.exec(`CREATE TABLE IF NOT EXISTS agent_price_cache (key TEXT PRIMARY KEY, val
  * temperature 0.7 lewat API langsung (tanpa agent gateway). */
 
 const IG_AI_TEXT_MODEL = "deepseek-flash";
-const IG_AI_VISION_MODEL = "deepseek-v4-flash-vision-exp";
-const IG_AI_FALLBACK_MODEL = "gemini-3.1-flash-lite";
-const IG_AI_MAX_TOKENS = 2000;   // min token model reasoning deepseek (sama dgn WA)
+// 15 Nov 2026 (perintah Kapten): GEMINI DIHAPUS. Xiaomi MiMo jadi fallback teks,
+// sekaligus model untuk GAMBAR / VIDEO (frame) / SUARA (ASR) agar iKiko bisa melihat & mendengar.
+const IG_AI_VISION_MODEL = "mimo-v2.6-pro";
+const IG_AI_FALLBACK_MODELS = ["mimo-v2.6-pro", "mimo-v2.6-flash"];
+const IG_AI_ASR_MODEL = "mimo-v2.5-asr";
+const XIAOMI_BASE = "https://api.xiaomimimo.com/v1";
+const IG_AI_MAX_TOKENS = 3500;   // 15 Nov 2026: samakan dgn WA — reasoning DeepSeek jangan sampai habis sebelum content
 const IG_AI_TEMPERATURE = 0.7;   // sama dengan WA iKiko
+// Sesi per pelanggan: setelah batas ini percakapan dirotasi (ringkas → sesi baru).
+const IG_SESSION = {
+  maxMessages: Number(process.env.IG_SESSION_MAX_MESSAGES || 24),
+  idleMin: Number(process.env.IG_SESSION_IDLE_MIN || 45),
+  maxChars: Number(process.env.IG_SESSION_MAX_CHARS || 6000),
+};
 
 function shaKey(secret) {
   return crypto.createHash("sha256").update(String(secret || "ikaral-dev-secret")).digest();
@@ -161,12 +200,17 @@ function decryptSecret(value) {
   }
 }
 function providerKey(provider) {
+  // 15 Nov 2026: kunci boleh datang dari DB (terenkripsi) ATAU env `<PROVIDER>_API_KEY`.
+  const envKey = String(process.env[`${String(provider).toUpperCase()}_API_KEY`] || "").trim();
   try {
     const r = db.prepare(`SELECT api_key_enc, active FROM ai_providers WHERE provider = ?`).get(provider);
-    if (!r || Number(r.active) !== 1) return "";
-    return decryptSecret(String(r.api_key_enc || ""));
+    if (r && Number(r.active) === 1) {
+      const k = decryptSecret(String(r.api_key_enc || ""));
+      if (k) return k;
+    }
+    return envKey;
   } catch {
-    return "";
+    return envKey;
   }
 }
 
@@ -192,7 +236,7 @@ const GAYA_BICARA_IG = `GAYA BICARA (WAJIB): kamu adalah staf asli toko iKARAL y
 - RAHASIA HARGA (WAJIB): JANGAN PERNAH menyebut angka harga modal, margin, atau keuntungan toko. Kalau pelanggan bertanya modal/margin/untung toko, jawab sopan tanpa angka: "Untuk harga modal itu rahasia toko ya kak 😊 yang pasti harga yang saya kasih sudah terbaik."
 - KOMPLAIN: kalau pelanggan komplain/marah, jangan membantah, jangan berjanji palsu, jangan debat. Cukup balas: "Baik kak, komplain kakak akan saya teruskan ke admin, mohon ditunggu ya 🙏".`;
 
-const PERAN_CS_IG = `PERAN CS (WAJIB): kamu CUSTOMER SERVICE murni, BUKAN sales. Fokus: layani pertanyaan service/perbaikan, komplain, tracking/status service, garansi. JANGAN menawarkan produk/sparepart/aksesoris untuk dijual, JANGAN menyebut harga jual produk utuh, JANGAN minta transfer/pembayaran. Kalau customer ingin beli sparepart/produk, arahkan dengan sopan ke admin penjualan: Palu wa.me/6281221200789, Manado/Tondano wa.me/6281355979791.`;
+const PERAN_CS_IG = `PERAN CS (WAJIB): kamu CUSTOMER SERVICE murni, BUKAN sales. Fokus: layani pertanyaan service/perbaikan, komplain, tracking/status service, garansi. JANGAN menawarkan produk/sparepart/aksesoris untuk dijual, JANGAN menyebut harga jual produk utuh, JANGAN minta transfer/pembayaran. Kalau customer ingin beli sparepart/produk, arahkan dengan sopan ke admin penjualan: Palu wa.me/6281221200789, Manado/Tondano wa.me/6282191111757.`;
 
 let KNOWLEDGE = [];
 let PRICE_ITEMS = [];
@@ -209,6 +253,9 @@ function refreshConfig() {
     if (o.min_gap_sec) CFG.min_gap_sec = Number(o.min_gap_sec) || CFG.min_gap_sec;
     if (o.max_per_hour) CFG.max_per_hour = Number(o.max_per_hour) || CFG.max_per_hour;
     if (o.window_hours) CFG.window_hours = Number(o.window_hours) || CFG.window_hours;
+    if (o.session_max_messages) IG_SESSION.maxMessages = Math.max(4, Number(o.session_max_messages) || IG_SESSION.maxMessages);
+    if (o.session_idle_min) IG_SESSION.idleMin = Math.max(5, Number(o.session_idle_min) || IG_SESSION.idleMin);
+    if (o.session_max_chars) IG_SESSION.maxChars = Math.max(1000, Number(o.session_max_chars) || IG_SESSION.maxChars);
   // 29 Okt 2026 (multi-akun IG): izinkan instance memaksa mode draft/send
   // lewat env (mis. rollout terkontrol akun baru) — menang atas nilai DB.
   const force = String(process.env.AUTO_REPLY_FORCE_MODE || "").toLowerCase();
@@ -378,7 +425,111 @@ function relevantPrices(items, message) {
   return top.length ? top : items.slice(0, Math.min(max, 15));
 }
 
-async function priceText(message) {
+/* ── 15 Nov 2026: pencocokan harga per MODEL (bukan top-40 acak) ────────────
+ * Akar masalah halusinasi harga: keyword "ip15" tidak cocok dengan nama item
+ * "iPhone 15 …" → daftar kosong → model mengarang angka. Sekarang: deteksi
+ * model → kirim SEMUA baris model itu (part + grade + harga), atau kosong. */
+function normalizeServiceItems(raw) {
+  const arr = (raw && (raw.items || raw.data || raw.rows)) || (Array.isArray(raw) ? raw : []);
+  const out = [];
+  for (const it of arr) {
+    if (!it || typeof it !== "object") continue;
+    const model = String(it.modelHP?.nama || it.model || "").trim();
+    const kat = String(it.subKategori?.kategori?.nama || "").trim();
+    const part = String(it.subKategori?.nama || "").trim();
+    const grade = String(it.subKategori?.grade || "").trim();
+    const harga = Number(it.harga ?? 0) || 0;
+    if (!model || !part || !harga) continue;
+    out.push({
+      name: [model, kat, part].filter(Boolean).join(" "),
+      model, part, grade, price: harga, category: kat,
+      warranty: String(it.subKategori?.garansi || ""),
+      status: String(it.statusEfektif || it.status || ""),
+    });
+  }
+  return out;
+}
+
+/** "ip15" / "iphone15" / "ip 15 pro max" → "iphone 15 pro max" */
+function detectModelQuery(text) {
+  let t = ` ${String(text || "").toLowerCase()} `;
+  t = t.replace(/\bip\s*(\d{1,2})/g, "iphone $1").replace(/iphone\s*(\d{1,2})/g, "iphone $1");
+  const m = t.match(/iphone\s*(\d{1,2})\s*(pro\s*max|pro|plus|max|mini|air|e)?/);
+  if (!m) return "";
+  const mod = String(m[2] || "").replace(/\s+/g, " ").trim();
+  return `iphone ${m[1]}${mod ? ` ${mod}` : ""}`;
+}
+
+function servicePriceBlock(items, message) {
+  const q = detectModelQuery(message);
+  if (!q) return "";
+  const lc = (s) => String(s || "").toLowerCase();
+  let rows = items.filter((i) => lc(i.model) === q);
+  if (!rows.length) rows = items.filter((i) => lc(i.model).startsWith(q));
+  if (!rows.length) return "";
+  const modelName = rows[0].model;
+  const seen = new Set();
+  const lines = [`HARGA RESMI (service.ikaral.id) — ${modelName} — sudah termasuk part + jasa pasang:`];
+  for (const r of rows) {
+    const key = `${r.category}|${r.part}|${r.price}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (lines.length > 13) break;
+    const label = String(r.part).toLowerCase().startsWith(String(r.category).toLowerCase()) ? r.part : `${r.category} ${r.part}`;
+    lines.push(`- ${label} [${r.grade || "-"}] Rp${r.price.toLocaleString("id-ID")} — ${r.status === "TERSEDIA" ? "ready" : "cek stok"}${r.warranty ? ` — garansi ${r.warranty}` : ""}`);
+  }
+  return lines.length > 1 ? lines.join("\n") : "";
+}
+
+/* -- 4 Des 2026 (perintah Kapten): harga service iKiko = POS /api/v1/services (baca-saja) --
+ * Sumber tunggal. Key agent CS dari env POS_AGENT_CS_KEY. Data di memori + cache DB (pos_services_v1)
+ * supaya tetap ada saat POS sempat tidak bisa dihubungi. */
+let POS_ITEMS = [];
+let POS_AT = 0;
+let POS_NEXT_TRY = 0;
+let POS_ERR_LOG_AT = 0;
+function posTtlMs() { return Math.max(1, Number(AGENT.price_cache_minutes) || 30) * 60000; }
+function loadPosFromDb() {
+  try {
+    const r = db.prepare(`SELECT value, fetched_at FROM agent_price_cache WHERE key = 'pos_services_v1'`).get();
+    if (!r) return false;
+    const items = POS_SVC.fromCompact(JSON.parse(r.value));
+    if (!items.length) return false;
+    POS_ITEMS = items;
+    POS_AT = new Date(r.fetched_at).getTime() || 0;
+    return true;
+  } catch { return false; }
+}
+function savePosToDb(items) {
+  try {
+    db.prepare(`INSERT INTO agent_price_cache (key,value,fetched_at) VALUES ('pos_services_v1',?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value, fetched_at=excluded.fetched_at`)
+      .run(JSON.stringify(POS_SVC.toCompact(items)), nowIso());
+  } catch (e) { log("WARN simpan cache harga POS:", String(e).slice(0, 100)); }
+}
+async function refreshPosServices(force = false) {
+  if (!String(process.env.POS_AGENT_CS_KEY || "").trim()) return false;
+  if (!force && POS_ITEMS.length && Date.now() - POS_AT < posTtlMs()) return true;
+  if (!force && Date.now() < POS_NEXT_TRY) return POS_ITEMS.length > 0;
+  try {
+    const items = await POS_SVC.fetchPosServices();
+    POS_ITEMS = items;
+    POS_AT = Date.now();
+    savePosToDb(items);
+    log(`harga POS dimuat: ${items.length} item, ${new Set(items.map((i) => i.model)).size} model`);
+    return true;
+  } catch (e) {
+    POS_NEXT_TRY = Date.now() + 60000;
+    if (!POS_ITEMS.length) loadPosFromDb();
+    if (Date.now() - POS_ERR_LOG_AT > 300000) {
+      POS_ERR_LOG_AT = Date.now();
+      log("WARN harga POS gagal:", String(e).slice(0, 140), POS_ITEMS.length ? `(pakai data tersimpan ${POS_ITEMS.length} item)` : "(belum ada data)");
+    }
+    return POS_ITEMS.length > 0;
+  }
+}
+
+async function priceText(message, fallbackMessages = [], current = "") {
   const parts = [];
   const source = String(AGENT.price_source || "manual");
   const manual = PRICE_ITEMS.filter((i) => i.source === "manual");
@@ -402,21 +553,110 @@ async function priceText(message) {
   }
 
   if (source === "service" || source === "both") {
-    let items = cacheGet("src_service");
+    if (String(process.env.POS_AGENT_CS_KEY || "").trim()) {
+      await refreshPosServices();
+      const blockPos = POS_ITEMS.length ? POS_SVC.buildPriceBlock(POS_ITEMS, String(current || message), { fallbackMessages }) : "";
+      if (blockPos) parts.push(blockPos);
+      return parts.join("\n");
+    }
+    let items = cacheGet("src_service2");
     if (!items || !items.length) {
       try {
         const base = String(AGENT.source_service_url || "").trim();
         const res = await fetch(base, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(20000) });
         if (res.ok) {
-          items = normalizeItems(JSON.parse(await res.text()));
-          if (items.length) cacheSet("src_service", items.slice(0, 4000));
+          items = normalizeServiceItems(JSON.parse(await res.text()));
+          if (items.length) cacheSet("src_service2", items.slice(0, 6000));
         }
       } catch { /* abaikan */ }
     }
-    if (items && items.length) parts.push(relevantPrices(items, message).map((i) => `- ${i.name} — Rp${i.price.toLocaleString("id-ID")}`).join("\n"));
+    const block = items && items.length ? servicePriceBlock(items, message) : "";
+    if (block) parts.push(block);
   }
 
   return parts.join("\n");
+}
+
+/* ─────────────── Sesi per pelanggan (rotasi konteks, 15 Nov 2026) ──────────────
+ * Tujuan (perintah Kapten): percakapan tidak menumpuk → tidak berat & tidak halu.
+ * Batas: N pesan per sesi / idle X menit / N karakter riwayat. Setelah batas,
+ * sesi ditutup dengan RINGKASAN (≤500 char) lalu sesi baru dimulai. */
+
+function ensureSession(convId) {
+  const now = nowIso();
+  let s = db.prepare(`SELECT * FROM ig_session WHERE conversation_id = ?`).get(convId);
+  if (!s) {
+    // Backfill: mulai dari pesan tertua 48 jam terakhir supaya ringkasan sesi bermakna.
+    const first = db.prepare(`SELECT MIN(created_at) AS t, COUNT(*) AS n FROM messages
+        WHERE conversation_id = ? AND created_at >= ?`).get(convId, new Date(Date.now() - 48 * 3600_000).toISOString());
+    const started = first?.t ? String(first.t) : now;
+    db.prepare(`INSERT INTO ig_session(conversation_id,session_no,started_at,msg_count,last_msg_at)
+                VALUES(?,1,?,?,?)`).run(convId, started, Number(first?.n || 0), now);
+    s = db.prepare(`SELECT * FROM ig_session WHERE conversation_id = ?`).get(convId);
+  }
+  return s;
+}
+
+function bumpSession(convId) {
+  try {
+    ensureSession(convId);
+    db.prepare(`UPDATE ig_session SET msg_count = msg_count + 1, last_msg_at = ? WHERE conversation_id = ?`).run(nowIso(), convId);
+  } catch (e) { log("WARN bumpSession:", String(e).slice(0, 120)); }
+}
+
+async function summarizeSession(convId, startedAt) {
+  try {
+    const rows = db.prepare(`SELECT direction, body FROM messages
+        WHERE conversation_id = ? AND created_at >= ? ORDER BY created_at ASC`).all(convId, startedAt);
+    if (!rows.length) return "";
+    const transcript = rows
+      .map((r) => `${r.direction === "in" ? "CUSTOMER" : "TOKO"}: ${String(r.body || "").replace(/\s+/g, " ").slice(0, 300)}`)
+      .join("\n").slice(-6000);
+    const out = await callXiaomiChat(
+      "Ringkas percakapan CS toko servis HP berikut untuk pegangan sesi berikutnya. Maksimal 450 karakter, bahasa Indonesia, ringkas faktual. WAJIB simpan: nama panggilan, tipe HP, keluhan/kerusakan, nomor nota (bila ada), harga yang sudah disebut, kesepakatan/janji, dan langkah berikutnya. Jangan mengarang; kalau tidak ada, tulis '-'. Balas hanya ringkasannya.",
+      transcript, [], "mimo-v2.6-flash",
+    );
+    return String(out || "").trim().slice(0, 600);
+  } catch (e) {
+    log("WARN ringkas sesi:", String(e).slice(0, 120));
+    return "";
+  }
+}
+
+async function rotateSession(convId, reason) {
+  const s = ensureSession(convId);
+  const summary = (await summarizeSession(convId, s.started_at)) || s.summary || "";
+  const now = nowIso();
+  db.prepare(`UPDATE ig_session SET session_no = session_no + 1, started_at = ?, msg_count = 0,
+              last_msg_at = ?, summary = ?, summary_at = ?, rotate_reason = ? WHERE conversation_id = ?`)
+    .run(now, now, summary, now, reason, convId);
+  try { db.prepare(`UPDATE ig_followup SET reset_at = ? WHERE conversation_id = ?`).run(now, convId); } catch {}
+  log(`SESI baru ${convId} #${s.session_no + 1} (alasan=${reason}, ringkasan=${summary ? summary.length : 0} char)`);
+  return ensureSession(convId);
+}
+
+/** Angka rupiah yang muncul di teks (>= Rp10.000). */
+function rupiahNumbers(text) {
+  const out = new Set();
+  const re = /rp\.?\s*([\d][\d.]{3,})/gi;
+  let m;
+  while ((m = re.exec(String(text || "")))) {
+    const n = Number(String(m[1]).replace(/\./g, ""));
+    if (Number.isFinite(n) && n >= 10000) out.add(n);
+  }
+  return out;
+}
+
+/** Harga yang tidak ada di daftar resmi → kembalikan daftar angka (atau null). */
+function priceGuard(draft, pricesText, userText, historyText = "") {
+  if (!pricesText || !/harga|berapa|biaya|estimasi|rp|juta|\bjt\b/i.test(String(userText || ""))) return null;
+  const allowed = rupiahNumbers(pricesText);
+  // angka yang sudah disebut di percakapan (mis. total nota 3.3jt) boleh diulang
+  for (const n of rupiahNumbers(historyText)) allowed.add(n);
+  for (const n of rupiahNumbers(userText)) allowed.add(n);
+  if (!allowed.size) return null;
+  const bad = [...rupiahNumbers(draft)].filter((n) => !allowed.has(n));
+  return bad.length ? bad : null;
 }
 
 /* ─────────────────────────────── Prompt ─────────────────────────────────── */
@@ -428,9 +668,10 @@ const TONE_MAP = {
 };
 
 /** System prompt gaya WA: base_prompt iKiko v8 (ai_agents) + konteks IG + fakta/harga/pengetahuan. */
-function buildSystemPrompt(customer, prices, knowledge) {
+function buildSystemPrompt(customer, prices, knowledge, sessionSummary = "") {
   const w = WA_AGENT || {};
   const parts = [];
+  const phInlinePrice = PROMPT_PH.hasPlaceholder([w.base_prompt, w.rules, w.knowledge].join("\n"), "DAFTAR_HARGA_SERVICE");
   if (String(w.base_prompt || "").trim()) parts.push(String(w.base_prompt).trim());
   if (String(w.tone || "").trim()) parts.push(`Gaya bicara: ${String(w.tone).trim()}`);
   if (String(w.language || "").trim()) parts.push(`Bahasa: ${String(w.language).trim()}`);
@@ -439,15 +680,28 @@ function buildSystemPrompt(customer, prices, knowledge) {
   if (String(w.prohibitions || "").trim()) parts.push(`Larangan:\n${String(w.prohibitions).trim()}`);
   parts.push(`KONTEKS KANAL: kamu sedang memegang DIRECT MESSAGE INSTAGRAM toko (@${OUR_USERNAME}). Semua balasanmu dikirim sebagai chat Instagram.`);
   parts.push(`Customer saat ini: ${customer || "(tidak diketahui)"}.`);
+  if (String(sessionSummary || "").trim()) {
+    parts.push(`RINGKASAN SESI SEBELUMNYA dengan pelanggan ini (pakai kalau relevan, JANGAN sebut kata "ringkasan/sesi/konteks" ke pelanggan):\n${String(sessionSummary).trim()}`);
+  }
+  parts.push(`BERPIKIR DULU SEBELUM MENJAWAB (internal — JANGAN tulis proses berpikirmu ke pelanggan):
+1. Apa persisnya yang ditanya? (harga / status servis / keluhan / lokasi / booking / komplain)
+2. Data apa yang sudah ADA di konteks ini? Model/tipe HP-nya apa, bagian apa yang rusak?
+3. Kalau soal harga: cari angkanya di DAFTAR HARGA di bawah. Ada → pakai PERSIS. Tidak ada → JANGAN mengarang angka; bilang perlu dicek teknisi atau tanya model dulu.
+4. Kalau soal status servis: hanya boleh pakai data yang benar-benar ada (nota/booking/pesan sebelumnya). Tidak ada data → jujur bilang akan dicek ke teknisi, JANGAN mengarang status.
+5. Baru susun balasan: empati singkat → jawab inti → SATU ajakan (bukan template).`);
   const facts = String(AGENT.store_facts || "").trim();
   parts.push(`FAKTA TOKO (satu-satunya kebenaran soal alamat/outlet/jam — JANGAN mengarang):\n${facts || "(belum tersedia — jangan menjawab soal lokasi/jam; arahkan akan dicek tim)"}`);
-  parts.push(`ATURAN HARGA SERVICE — KONSULTASI DULU (PERINTAH KAPTEN 24 Okt 2026, PENTING): saat ditanya harga/biaya service JANGAN langsung sebut angka. Tanya gejala/kerusakan dulu secara natural (1-2 pertanyaan), beri edukasi singkat penyebab + risiko yang berujung ke iKaral, BARU sebut estimasi setelah customer menceritakan kerusakannya atau meminta harga ke-2 kalinya. Setiap menyebut harga, akhiri dengan VARIASI natural yang artinya "estimasi 3-5 hari terakhir untuk kerusakan yang sama" — jangan kalimat identik berulang. Nego tipis/sangat tipis boleh (maks sekitar 5-10% atau pembulatan) SELALU dengan bandingkan insentif (check-in di store / dibuatkan nomor antrean / prioritas antre) — selisih kecil; nego besar serahkan ke teknisi. Ada perbandingan kompetitor → jelaskan relevan (tingkatan part Original Premium/Super/Standar, garansi, teknisi board-level) tanpa menjelekan siapa pun. Kalau tidak ada solusi → jawab sopan + tawarkan cek teknisi.`);
-  parts.push(`DAFTAR HARGA (sumber: API service.ikaral.id — sebut angka HANYA jika persis ada di sini, dan HANYA setelah konsultasi gejala sesuai aturan di atas):\n${String(prices || "").trim() || "(belum tersedia — jangan sebut angka apa pun; minta detail lalu bilang teknisi cek)"}`);
-  parts.push(`PENGETAHUAN TAMBAHAN (dokumen yang diunggah owner; pakai kalau relevan):\n${String(knowledge || "").trim() || "(tidak ada)"}`);
+  parts.push(`ATURAN HARGA SERVICE — KONSULTASI DULU (PERINTAH KAPTEN 24 Okt 2026, PENTING): saat ditanya harga/biaya service JANGAN langsung sebut angka. Tanya gejala/kerusakan dulu secara natural (1-2 pertanyaan), beri edukasi singkat penyebab + risiko yang berujung ke iKaral, BARU sebut harga (harga final, TANPA kata "estimasi") setelah customer menceritakan kerusakannya atau meminta harga ke-2 kalinya. Setiap menyebut harga, akhiri dengan ajakan natural ke store (datang langsung ke store; untuk booking/antrean ajak chat WhatsApp store) — JANGAN pakai kata "estimasi", JANGAN mengklaim data hari atau jumlah kasus, dan jangan kalimat identik berulang. Nego boleh dan harus natural (maks 5%, atau pembulatan) SELALU dengan bandingkan insentif (check-in di store / dibuatkan nomor antrean / prioritas antre) — selisih kecil; nego besar serahkan ke teknisi. Ada perbandingan kompetitor → jelaskan relevan (tingkatan part Original Premium/Super/Standar, garansi, teknisi board-level) tanpa menjelekan siapa pun. Kalau tidak ada solusi → jawab sopan + tawarkan cek teknisi.`);
+  parts.push(`PENTING: tabel \"Panduan Range\" dan contoh harga lama di teks panduan di atas SUDAH TIDAK BERLAKU. Satu-satunya sumber harga yang sah adalah DAFTAR HARGA di bawah (data resmi toko). Kalau angka bentrok, DAFTAR HARGA yang menang.`);
+  parts.push(phInlinePrice && String(prices || "").trim()
+    ? `DAFTAR HARGA: lihat bagian "Harga service" di atas (hanya angka di sana yang boleh disebut, dan HANYA setelah konsultasi gejala sesuai aturan di atas).`
+    : `DAFTAR HARGA (data resmi toko — sebut angka HANYA jika persis ada di sini, dan HANYA setelah konsultasi gejala sesuai aturan di atas):\n${String(prices || "").trim() || "(belum tersedia — jangan sebut angka apa pun; minta detail lalu bilang teknisi cek)"}`);  parts.push(`PENGETAHUAN TAMBAHAN (dokumen yang diunggah owner; pakai kalau relevan):\n${String(knowledge || "").trim() || "(tidak ada)"}`);
   parts.push(GAYA_BICARA_IG);
   parts.push(PERAN_CS_IG);
   parts.push(`KEBIJAKAN ALIH KE MANUSIA:\n${String(AGENT.handoff_policy || "-")}\nKalau harus dialihkan ke manusia, balas PERSIS: HANDOFF\nKalau tidak bisa dipastikan, gunakan kalimat aman: "${String(AGENT.fallback || "akan kami cek dulu ya Kak")}"\nBalas HANYA isi pesannya (tanpa tanda kutip/label).`);
-  return parts.join("\n\n");
+  const filledPrompt = PROMPT_PH.fillPlaceholders(parts.join("\n\n"), { DAFTAR_HARGA_SERVICE: String(prices || "").trim() });
+  if (filledPrompt.emptied.length) log("INFO placeholder prompt tanpa data:", filledPrompt.emptied.join(","));
+  return filledPrompt.text;
 }
 
 /* ─────────────────────────────── Media pelanggan ─────────────────────────
@@ -491,28 +745,64 @@ function videoToFrameParts(fullPath) {
   return parts;
 }
 
-async function transcribeAudio(fullPath, mime) {
-  const key = process.env.OPENAI_API_KEY || "";
-  if (!key) return "";
+/** ASR Xiaomi MiMo (mimo-v2.5-asr) — input mp3/wav base64, 15 Nov 2026. */
+async function xiaomiAsr(fullPath, mime) {
   try {
-    const buf = fs.readFileSync(fullPath);
-    if (buf.length > MAX_MEDIA_BYTES) return "";
-    const form = new FormData();
-    form.append("file", new Blob([buf], { type: mime || "audio/mpeg" }), path.basename(fullPath));
-    form.append("model", process.env.OPENAI_TRANSCRIBE_MODEL || "whisper-1");
-    form.append("language", "id");
-    const base = String(process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
-    const r = await fetch(`${base}/audio/transcriptions`, {
-      method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form,
-      signal: AbortSignal.timeout(60000),
+    let src = fullPath;
+    let tmp = "";
+    const ext = path.extname(fullPath).toLowerCase();
+    if (![".mp3", ".wav"].includes(ext)) {
+      tmp = path.join(os.tmpdir(), `asr-${Date.now()}.mp3`);
+      execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-i", fullPath, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "64k", "-y", tmp], { timeout: 60000 });
+      if (!fs.existsSync(tmp) || fs.statSync(tmp).size === 0) throw new Error("konversi audio gagal");
+      src = tmp;
+    }
+    const buf = fs.readFileSync(src);
+    if (buf.length > 10 * 1024 * 1024) throw new Error("audio > 10MB");
+    const m = String(mime || "").startsWith("audio/wav") ? "audio/wav" : "audio/mpeg";
+    const out = await xiaomiRequest({
+      model: IG_AI_ASR_MODEL,
+      messages: [{
+        role: "user",
+        content: [{ type: "input_audio", input_audio: { data: `data:${m};base64,${buf.toString("base64")}` } }],
+      }],
+      max_tokens: 1000,
+      asr_options: { language: "auto" },
     });
-    if (!r.ok) { log(`WARN transkrip audio HTTP ${r.status}`); return ""; }
-    const j = await r.json();
-    return String(j?.text || "").trim();
+    if (tmp) { try { fs.rmSync(tmp, { force: true }); } catch {} }
+    return String(out || "").trim();
   } catch (e) {
-    log("WARN transkrip audio:", String(e).slice(0, 120));
+    log("WARN transkrip xiaomi:", String(e).slice(0, 120));
     return "";
   }
+}
+
+async function transcribeAudio(fullPath, mime) {
+  const key = process.env.OPENAI_API_KEY || "";
+  if (key) {
+    try {
+      const buf = fs.readFileSync(fullPath);
+      if (buf.length <= MAX_MEDIA_BYTES) {
+        const form = new FormData();
+        form.append("file", new Blob([buf], { type: mime || "audio/mpeg" }), path.basename(fullPath));
+        form.append("model", process.env.OPENAI_TRANSCRIBE_MODEL || "whisper-1");
+        form.append("language", "id");
+        const base = String(process.env.OPENAI_BASE_URL || "https://api.openai.com/v1").replace(/\/+$/, "");
+        const r = await fetch(`${base}/audio/transcriptions`, {
+          method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form,
+          signal: AbortSignal.timeout(60000),
+        });
+        if (r.ok) {
+          const j = await r.json();
+          const t = String(j?.text || "").trim();
+          if (t) return t;
+        } else log(`WARN transkrip audio HTTP ${r.status} → coba Xiaomi ASR`);
+      }
+    } catch (e) {
+      log("WARN transkrip audio:", String(e).slice(0, 120), "→ coba Xiaomi ASR");
+    }
+  }
+  return xiaomiAsr(fullPath, mime);
 }
 
 /** Bangun content-part media + catatan teks untuk pesan model. */
@@ -550,7 +840,7 @@ async function buildMediaParts(mediaPath, mediaMime, msgKind) {
  * Deterministik (tidak bergantung pada kepatuhan model).
  */
 const SALES_PALU = process.env.IG_SALES_PALU || "wa.me/6281221200789";
-const SALES_MANADO = process.env.IG_SALES_MANADO || "wa.me/6281355979791";
+const SALES_MANADO = process.env.IG_SALES_MANADO || "wa.me/6282191111757";
 const BUY_VERB = /\b(beli|beliin|belikan|dibeli|order|pesan|booking|jual|jualnya|ready|stok|stoknya)\b/i;
 const PROD_NOUN = /\b(casing|case|softcase|hardcase|cover|tempered|glass|anti\s*gores|screen\s*guard|charger|casan|adapter|kabel|cable|lightning|type-?c|powerbank|power\s*bank|headset|earphone|tws|handsfree|aksesoris|accessor(y|ies)|sparepart|spare\s*part|part|lcd|layar|baterai|batre|battery|touchscreen|flex|konektor|dock|charging\s*port|kamera|speaker|mic)\b/i;
 const SERVICE_VERB = /\b(service|servis|perbaiki|perbaikan|benerin|repair|ganti|pasang|bongkar|copot|lepas|cek|upgrade)\b/i;
@@ -607,26 +897,41 @@ async function callDeepseekVision(system, userText, mediaParts) {
   return out;
 }
 
-async function callGeminiFallback(system, userText, prior) {
-  const key = providerKey("gemini");
-  if (!key) throw new Error("key gemini kosong");
-  const contents = [
-    { role: "user", parts: [{ text: system }] },
-    ...prior.map((h) => ({ role: h.role, parts: [{ text: h.content }] })),
-    { role: "user", parts: [{ text: userText }] },
-  ];
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${IG_AI_FALLBACK_MODEL}:generateContent`, {
+/* ── Xiaomi MiMo (OpenAI-compatible) — pengganti Gemini, 15 Nov 2026 ────────
+ * Dipakai untuk: fallback teks, VISION (gambar/frame video), dan ASR (pesan suara). */
+async function xiaomiRequest(body) {
+  const key = providerKey("xiaomi");
+  if (!key) throw new Error("key xiaomi kosong");
+  const res = await fetch(`${XIAOMI_BASE}/chat/completions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": key },
-    body: JSON.stringify({ contents, systemInstruction: { parts: [{ text: system }] }, generationConfig: { maxOutputTokens: 400, temperature: IG_AI_TEMPERATURE } }),
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+    body: JSON.stringify(body),
     signal: AbortSignal.timeout(120000),
   });
   const raw = await res.text();
-  if (!res.ok) throw new Error(`gemini HTTP ${res.status} ${raw.slice(0, 120)}`);
+  if (!res.ok) throw new Error(`xiaomi HTTP ${res.status} ${raw.slice(0, 120)}`);
   const j = JSON.parse(raw);
-  const out = String(j?.candidates?.[0]?.content?.parts?.map((p) => p.text ?? "").join("") ?? "").trim();
-  if (!out) throw new Error("output gemini kosong");
+  const out = String(j?.choices?.[0]?.message?.content ?? "").trim();
+  if (!out) throw new Error("output xiaomi kosong");
   return out;
+}
+
+async function callXiaomiChat(system, userText, prior, model = IG_AI_FALLBACK_MODELS[0]) {
+  const messages = [
+    { role: "system", content: system },
+    ...prior.map((h) => ({ role: h.role, content: h.content })),
+    { role: "user", content: userText },
+  ];
+  // model reasoning bisa menghabiskan budget untuk reasoning_content → beri ruang
+  return xiaomiRequest({ model, messages, max_tokens: Math.max(IG_AI_MAX_TOKENS, 4096), temperature: IG_AI_TEMPERATURE });
+}
+
+async function callXiaomiVision(system, userText, mediaParts) {
+  const content = [
+    ...mediaParts.map((p) => ({ type: "image_url", image_url: { url: p?.image_url?.url ?? p } })),
+    { type: "text", text: `${system}\n\n${userText}` },
+  ];
+  return xiaomiRequest({ model: IG_AI_VISION_MODEL, messages: [{ role: "user", content }], max_tokens: Math.max(IG_AI_MAX_TOKENS, 2048), temperature: IG_AI_TEMPERATURE });
 }
 
 /** Fallback terakhir: jalur gateway via agent ikaral-cs (pakai model agent
@@ -661,7 +966,7 @@ async function callModelViaGateway(prompt, mediaParts = [], mediaNotes = []) {
 }
 
 /** Mesin utama gaya WA: deepseek-flash (teks) / vision-exp (gambar), riwayat
- *  sebagai turn chat asli, fallback gemini, penyelamat terakhir = gateway. */
+ *  sebagai turn chat asli, fallback xiaomi (15 Nov 2026), penyelamat terakhir = gateway. */
 async function callModel(system, mediaParts = [], mediaNotes = [], history = [], userText = "") {
   const text = mediaNotes.length ? `${userText}\n\nCATATAN MEDIA DARI PELANGGAN:\n${mediaNotes.join("\n")}` : userText;
   const prior = (history || [])
@@ -669,6 +974,8 @@ async function callModel(system, mediaParts = [], mediaNotes = [], history = [],
     .slice(-16);
 
   if (mediaParts.length) {
+    try { return { ok: true, text: await callXiaomiVision(system, text, mediaParts) }; }
+    catch (e) { log(`   WARN vision xiaomi: ${String(e?.message || e).slice(0, 120)} → lanjut vision deepseek`); }
     try { return { ok: true, text: await callDeepseekVision(system, text, mediaParts) }; }
     catch (e) { log(`   WARN vision deepseek: ${String(e?.message || e).slice(0, 120)} → lanjut teks`); }
   }
@@ -679,8 +986,10 @@ async function callModel(system, mediaParts = [], mediaNotes = [], history = [],
       await new Promise((r) => setTimeout(r, 800));
     }
   }
-  try { return { ok: true, text: await callGeminiFallback(system, text, prior) }; }
-  catch (e) { log(`   WARN gemini: ${String(e?.message || e).slice(0, 120)}`); }
+  for (const m of IG_AI_FALLBACK_MODELS) {
+    try { return { ok: true, text: await callXiaomiChat(system, text, prior, m) }; }
+    catch (e) { log(`   WARN xiaomi ${m}: ${String(e?.message || e).slice(0, 120)}`); }
+  }
   log("   INFO: semua jalur utama gagal → penyelamat gateway (agent ikaral-cs)");
   return callModelViaGateway(system, mediaParts, mediaNotes);
 }
@@ -902,6 +1211,7 @@ async function flushStaleDrafts() {
     const sent = await sendIg(String(wa), r.draft);
     if (sent.ok) {
       recordOutgoing(r.conversation_id, r.draft);
+      bumpSession(r.conversation_id);
       db.prepare(`UPDATE ig_autoreply SET status='sent', error='flush otomatis saat jam buka', handled_at=? WHERE id=?`)
         .run(nowIso(), r.id);
       log(`FLUSH DRAFT → ${r.conversation_id} @${r.customer}: ${String(r.draft).slice(0, 100)}`);
@@ -952,7 +1262,39 @@ async function cycle() {
     }
     const ageH = (Date.now() - new Date(cand.created_at).getTime()) / 3600_000;
     if (ageH > CFG.window_hours) { putRow(cand, { status: "skipped_window", error: `di luar window ${CFG.window_hours} jam (Meta)` }); continue; }
-    if (COMPLAIN_RE.test(String(cand.body || ""))) { putRow(cand, { status: "skipped_handoff", error: "keyword komplain → manusia" }); continue; }
+    if (COMPLAIN_RE.test(String(cand.body || ""))) {
+      // 20 Nov 2026 (perintah Kapten): komplain di DM IG → agent kirim NOMOR
+      // IKPOS dalam bentuk link wa.me dengan template terisi otomatis
+      // (agent + cabang). Customer klik → template terkirim ke line iKPOS →
+      // iKPOS minta foto nota → teruskan manusia. Percakapan di-handoff
+      // (AI diam) lalu auto-resume lewat loop handoff di aplikasi.
+      const cabang = STORE || "Palu";
+      const tpl = `Halo iKPOS, saya pelanggan iKARAL. Komplain ini diteruskan oleh agent ${AGENT.agent_name || "iKiko"} (cabang ${cabang}). Berikut keluhan saya — saya lampirkan foto nota service saya:`;
+      const link = `https://wa.me/${IKPOS_WA_NUMBER}?text=${encodeURIComponent(tpl)}`;
+      const msg = `Baik kak, untuk komplain mohon hubungi tim iKPOS kami di link ini ya 👇\n${link}\n\n` +
+        `Klik linknya — pesan sudah terisi otomatis, kakak tinggal kirim + lampirkan foto nota service kakak 🙏`;
+      if (CFG.mode === "send") {
+        const recipient = String(cand.customer_wa || "");
+        const sent = await sendIg(recipient, msg);
+        if (sent.ok) {
+          const ts = nowIso();
+          const mid = `msg_igauto_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+          db.prepare(`INSERT INTO messages (id,conversation_id,direction,body,sender,kind,created_at,agent_id,device_id)
+                      VALUES (?,?,'out',?,?,'text',?,NULL,?)`)
+            .run(mid, cand.conversation_id, msg, OUR_USERNAME, ts, IG_DEVICE_ID);
+          db.prepare(`UPDATE conversations SET last_message=?, last_message_at=?, unread=0, status='replied' WHERE id=?`)
+            .run(msg.slice(0, 200), ts, cand.conversation_id);
+          log(`   → LINK IKPOS terkirim ke ${cand.customer_name}`);
+        } else {
+          putRow(cand, { status: "error", error: `kirim link iKPOS gagal: ${sent.error}` });
+          db.prepare(`UPDATE conversations SET handoff=1 WHERE id=?`).run(cand.conversation_id);
+          continue;
+        }
+      }
+      putRow(cand, { status: "skipped_handoff", error: "keyword komplain → link iKPOS" });
+      db.prepare(`UPDATE conversations SET handoff=1 WHERE id=?`).run(cand.conversation_id);
+      continue;
+    }
 
     const last = db.prepare(`SELECT MAX(handled_at) t FROM ig_autoreply
         WHERE conversation_id = ? AND status IN ('sent','sent_manual','draft')`).get(cand.conversation_id).t;
@@ -962,18 +1304,35 @@ async function cycle() {
     if (handledThisHour + done >= CFG.max_per_hour) { log("cap per jam tercapai, tunda siklus ini"); break; }
 
     // Reset konteks (follow-up tak dijawab) -> agent mulai dari nol; riwayat sebelum reset diabaikan.
+    // 15 Nov 2026: + rotasi SESI (batas pesan / idle) supaya konteks tidak berat & tidak halu.
+    let sess = ensureSession(cand.conversation_id);
+    const idleMin = (Date.now() - new Date(sess.last_msg_at).getTime()) / 60000;
+    const rotateReason = sess.msg_count >= IG_SESSION.maxMessages ? "limit" : (idleMin > IG_SESSION.idleMin ? "idle" : "");
+    if (rotateReason) sess = await rotateSession(cand.conversation_id, rotateReason);
     const resetAt = db.prepare(`SELECT reset_at FROM ig_followup WHERE conversation_id=?`).get(cand.conversation_id)?.reset_at;
-    const history = resetAt
-      ? db.prepare(`SELECT direction, body FROM messages
-          WHERE conversation_id = ? AND created_at >= ? AND rowid < ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, resetAt, cand.rid, MAX_CONTEXT).reverse()
-      : db.prepare(`SELECT direction, body FROM messages
-          WHERE conversation_id = ? AND rowid < ? ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(cand.conversation_id, cand.rid, MAX_CONTEXT).reverse();
-    const histRoles = history.map((h) => ({ role: h.direction === "out" ? "assistant" : "user", content: String(h.body || "[media]") }));
+    const sinceIso = resetAt && new Date(resetAt) > new Date(sess.started_at) ? resetAt : sess.started_at;
+    const history = db.prepare(`SELECT direction, body FROM messages
+        WHERE conversation_id = ? AND created_at >= ? AND rowid < ? ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(cand.conversation_id, sinceIso, cand.rid, MAX_CONTEXT).reverse();
+    let usedChars = 0;
+    const histRoles = [];
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const h = history[i];
+      const text = String(h.body || "[media]");
+      if (usedChars + text.length > IG_SESSION.maxChars && histRoles.length) break;
+      usedChars += text.length;
+      histRoles.unshift({ role: h.direction === "out" ? "assistant" : "user", content: text });
+    }
 
     log(`AI → conv ${cand.conversation_id} @${cand.customer_name}: "${String(cand.body || "").slice(0, 60)}"`);
     // 5 Okt 2026: niat BELI produk/aksesoris -> lempar ke admin penjualan (bukan ranah CS).
     const salesRedirect = salesRedirectFor(String(cand.body || ""), cand.customer_name);
-    const prices = salesRedirect ? "" : await priceText(String(cand.body || ""));
+    const recentIn = db.prepare(`SELECT body FROM messages WHERE conversation_id = ? AND direction = 'in'
+        ORDER BY created_at DESC, rowid DESC LIMIT 4`).all(cand.conversation_id).map((r) => String(r.body || "")).reverse();
+    const priceQuery = [...recentIn, String(cand.body || "")].join(" ");
+    const posModelHit = POS_ITEMS.length > 0 && POS_SVC.pickModels(POS_ITEMS, String(cand.body || "")).kind !== "none";
+    const priceIntent = /harga|berapa|biaya|estimasi|rp|juta|\bjt\b|standar|super|premium|ori\b/i.test(priceQuery) || !!detectModelQuery(priceQuery) || posModelHit;
+    const prices = salesRedirect || !priceIntent ? "" : await priceText(priceQuery, recentIn.slice().reverse(), String(cand.body || ""));
     const knowledge = salesRedirect ? "" : selectKnowledge(String(cand.body || ""));
     const media = salesRedirect ? { parts: [], notes: [] } : await buildMediaParts(cand.media_path, cand.media_mime, cand.msg_kind);
     if (media.parts.length) log(`   media: ${media.parts.length} lampiran dikirim ke model`);
@@ -981,13 +1340,26 @@ async function cycle() {
     const res = salesRedirect ? { ok: true, text: salesRedirect } : await (async () => {
       // 28 Okt 2026 (perintah Kapten): tampilkan "sedang mengetik" selama iKiko
       // menganalisa — customer tidak dibalas terlalu instan.
-      void sendIgAction(String(cand.customer_wa || ""), "typing_on");
-      return callModel(buildSystemPrompt(cand.customer_name, prices, knowledge), media.parts, media.notes, histRoles, String(cand.body || ""));
+      if (CFG.mode === "send") void sendIgAction(String(cand.customer_wa || ""), "typing_on");
+      return callModel(buildSystemPrompt(cand.customer_name, prices, knowledge, sess.summary), media.parts, media.notes, histRoles, String(cand.body || ""));
     })();
     done++;
 
     if (!res.ok) { putRow(cand, { status: "error", error: res.error }); log(`   ERR AI: ${res.error}`); continue; }
-    const draft = res.text.replace(/^["'`]+|["'`]+$/g, "").trim();
+    let draft = res.text.replace(/^["'`]+|["'`]+$/g, "").trim();
+    // Penjaga harga (15 Nov 2026): angka yang tidak ada di daftar resmi → minta model perbaiki sekali.
+    const histText = histRoles.map((h) => h.content).join("\n");
+    const badPrices = priceGuard(draft, prices, String(cand.body || ""), histText);
+    if (badPrices) {
+      log(`   WARN harga di luar daftar: ${badPrices.join(", ")} → minta perbaiki`);
+      const fix = await callModel(
+        `${buildSystemPrompt(cand.customer_name, prices, knowledge, sess.summary)}\n\nKOREKSI WAJIB: balasan sebelumnya memuat angka yang TIDAK ADA di DAFTAR HARGA resmi: ${badPrices.join(", ")}. Jangan pakai angka itu. Sebut HANYA angka yang tertulis di daftar; kalau yang ditanya tidak ada di daftar, jangan sebut angka sama sekali — bilang akan dicek teknisi.`,
+        [], [], histRoles, String(cand.body || ""),
+      );
+      if (fix.ok && !priceGuard(fix.text, prices, String(cand.body || ""), histText)) draft = fix.text.replace(/^["'`]+|["'`]+$/g, "").trim();
+      else draft = "Untuk memastikan tidak salah info, harga pastinya saya konfirmasikan dulu ke teknisi ya kak 🙏 nanti saya kabari lagi.";
+    }
+    draft = draft.replace(/^\s*(BOOKING|ESTIMASI)\s*:.*$/gim, "").trim(); // IG tidak punya booking: baris direktif WA tidak boleh bocor ke pelanggan
     if (!draft || /^HANDOFF\b/i.test(draft)) {
       putRow(cand, { status: "skipped_handoff", error: `model pilih HANDOFF: ${draft.slice(0, 60)}` });
       log("   → HANDOFF (tidak dibalas)");
@@ -1004,6 +1376,7 @@ async function cycle() {
     const canSend = CFG.mode === "send" && (String(AGENT.allow_outside_hours) === "true" || !outsideHours());
     if (!canSend) {
       putRow(cand, { draft, status: "draft" });
+      bumpSession(cand.conversation_id);
       log(`   → DRAFT: ${draft.slice(0, 120)}${CFG.mode === "send" ? " (di luar jam buka)" : ""}`);
       continue;
     }
@@ -1011,7 +1384,7 @@ async function cycle() {
     const sent = await (async () => {
       // Jeda berpikir natural + matikan indikator mengetik sebelum kirim.
       await new Promise((r) => setTimeout(r, 2500 + Math.floor(Math.random() * 2000)));
-      void sendIgAction(String(cand.customer_wa || ""), "typing_off");
+      if (CFG.mode === "send") void sendIgAction(String(cand.customer_wa || ""), "typing_off");
       return sendIg(String(cand.customer_wa || ""), draft);
     })();
     if (sent.ok) {
@@ -1023,6 +1396,7 @@ async function cycle() {
       db.prepare(`UPDATE conversations SET last_message=?, last_message_at=?, unread=0, status='replied' WHERE id=?`)
         .run(draft.slice(0, 200), ts, cand.conversation_id);
       putRow(cand, { draft, status: "sent" });
+      bumpSession(cand.conversation_id);
       log(`   → TERKIRIM: ${draft.slice(0, 120)}`);
     } else {
       putRow(cand, { status: "error", error: sent.error });
@@ -1033,9 +1407,10 @@ async function cycle() {
 }
 
 async function main() {
-  log(`autoreply start | engine=wa-mirror model=${IG_AI_TEXT_MODEL} t=${IG_AI_TEMPERATURE} poll=${POLL_MS}ms device=${IG_DEVICE_ID} fallback=gemini→gateway`);
+  log(`autoreply start | engine=wa-mirror model=${IG_AI_TEXT_MODEL} t=${IG_AI_TEMPERATURE} poll=${POLL_MS}ms device=${IG_DEVICE_ID} fallback=xiaomi→gateway`);
   refreshConfig();
-  log(`konfigurasi awal: enabled=${CFG.enabled} mode=${CFG.mode} agent=${AGENT.agent_name} pengetahuan=${KNOWLEDGE.length} harga=${PRICE_ITEMS.length} sumber=${AGENT.price_source}`);
+  await refreshPosServices(true);
+  log(`konfigurasi awal: enabled=${CFG.enabled} mode=${CFG.mode} agent=${AGENT.agent_name} pengetahuan=${KNOWLEDGE.length} harga=${PRICE_ITEMS.length + POS_ITEMS.length} pos=${POS_ITEMS.length} sumber=${AGENT.price_source}`);
   baseline();
   let lastState = "";
   for (;;) {
@@ -1054,7 +1429,54 @@ async function main() {
   }
 }
 
-const __isMain = !!process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (__isMain) main();
+/* ───────────────────────── CLI operasional (agent-side) ─────────────────────
+ * --selftest "pertanyaan"  : uji prompt+model TANPA mengirim pesan
+ * --session <conv_id>      : lihat status sesi pelanggan
+ * --reset <conv_id>        : tutup sesi & mulai sesi baru (ringkas dulu)
+ * --reset-idle <menit>     : reset semua percakapan yang idle > N menit
+ */
+async function cli() {
+  const a = process.argv.slice(2);
+  if (!a.length) return false;
+  refreshConfig();
+  if (a[0] === "--selftest") {
+    const q = a.slice(1).join(" ") || "Berapa harga LCD iPhone 15?";
+    const prices = await priceText(q);
+    const knowledge = selectKnowledge(q);
+    const res = await callModel(buildSystemPrompt("Uji", prices, knowledge, ""), [], [], [], q);
+    console.log("=== DAFTAR HARGA DIKIRIM ===\n" + (prices || "(kosong)"));
+    console.log("\n=== JAWABAN MODEL ===\n" + (res.ok ? res.text : "ERR " + res.error));
+    if (res.ok) {
+      const bad = priceGuard(res.text, prices, q);
+      console.log("\n=== PENJAGA HARGA ===\n" + (bad ? "DI LUAR DAFTAR: " + bad.join(", ") : "OK"));
+    }
+    return true;
+  }
+  if (a[0] === "--session" && a[1]) {
+    const s = ensureSession(a[1]);
+    console.log(JSON.stringify(s, null, 1));
+    return true;
+  }
+  if (a[0] === "--reset" && a[1]) {
+    const s = await rotateSession(a[1], "manual");
+    console.log(`Sesi baru #${s.session_no} untuk ${a[1]}\nRingkasan: ${s.summary || "(kosong)"}`);
+    return true;
+  }
+  if (a[0] === "--reset-idle") {
+    const min = Number(a[1] || 240);
+    const rows = db.prepare(`SELECT conversation_id FROM ig_session
+        WHERE (julianday('now') - julianday(last_msg_at)) * 1440 >= ?`).all(min);
+    for (const r of rows) await rotateSession(r.conversation_id, `idle>${min}m`);
+    console.log(`Reset ${rows.length} sesi idle > ${min} menit`);
+    return true;
+  }
+  return false;
+}
 
-export { buildSystemPrompt, callModel, buildMediaParts, videoToFrameParts, cycle, salesRedirectFor, followUpPass };
+const __isMain = !!process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (__isMain) {
+  const handled = await cli();
+  if (!handled) main();
+}
+
+export { buildSystemPrompt, callModel, buildMediaParts, videoToFrameParts, cycle, salesRedirectFor, followUpPass, priceText, priceGuard, detectModelQuery, servicePriceBlock, rotateSession };

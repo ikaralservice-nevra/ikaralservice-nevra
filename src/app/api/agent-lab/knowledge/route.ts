@@ -5,7 +5,13 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { requireAuth } from "@/lib/auth";
 import { initDb } from "@/lib/init";
+import { getDb } from "@/lib/db";
 import { addKnowledge, deleteKnowledge, listKnowledge, listKnowledgeMeta, ocrImage, toggleKnowledge } from "@/lib/agent-brain";
+
+// 4 Des 2026 (perintah Kapten): perubahan/hapus dokumen -> isi lama otomatis masuk riwayat versi (bisa dikembalikan).
+const { snapshotKnowledge } = require("../../../../lib/agent-versions.cjs") as {
+  snapshotKnowledge: (db: unknown, kid: string, meta?: { by?: string; source?: string; note?: string; action?: string }) => number | null;
+};
 
 // PENGETAHUAN AGENT — upload dokumen (teks/PDF/gambar→OCR). OWNER ONLY.
 export const dynamic = "force-dynamic";
@@ -116,6 +122,10 @@ export async function DELETE(req: NextRequest) {
   if (bad) return bad;
   const id = new URL(req.url).searchParams.get("id") || "";
   if (!id) return NextResponse.json({ error: "id wajib" }, { status: 400 });
+  try {
+    const au = requireAuth(req);
+    snapshotKnowledge(getDb(), id, { by: au ? String(au.userId) : "owner", source: "dashboard", action: "delete", note: "dihapus dari dashboard" });
+  } catch { /* riwayat opsional */ }
   deleteKnowledge(id);
   return NextResponse.json({ ok: true });
 }
@@ -126,6 +136,10 @@ export async function PATCH(req: NextRequest) {
   if (bad) return bad;
   const body = (await req.json().catch(() => null)) as { id?: string; active?: boolean } | null;
   if (!body?.id) return NextResponse.json({ error: "id wajib" }, { status: 400 });
+  try {
+    const au = requireAuth(req);
+    snapshotKnowledge(getDb(), body.id, { by: au ? String(au.userId) : "owner", source: "dashboard", action: "update", note: "ubah status aktif dari dashboard" });
+  } catch { /* riwayat opsional */ }
   toggleKnowledge(body.id, body.active !== false);
   return NextResponse.json({ ok: true });
 }

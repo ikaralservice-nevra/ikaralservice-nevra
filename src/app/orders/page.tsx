@@ -205,7 +205,7 @@ export default function OrdersPage() {
                         <>
                           {(o.status === "created" || o.status === "pending_payment") && (
                             <Button variant="outline" size="sm" disabled={updating} onClick={() => changeStatus(o, "paid")}>
-                              <CheckCircle2 className="h-3.5 w-3.5 text-success" /> Dibayar
+                              <CheckCircle2 className="h-3.5 w-3.5 text-success" /> Ojol ambil &amp; bayar
                             </Button>
                           )}
                           {o.status === "paid" && (
@@ -251,7 +251,7 @@ export default function OrdersPage() {
             )}
             {!isAgent && (detail?.status === "created" || detail?.status === "pending_payment") && (
               <Button onClick={() => detail && changeStatus(detail, "paid")} loading={updating}>
-                <CheckCircle2 className="h-4 w-4" /> Tandai Dibayar
+                <CheckCircle2 className="h-4 w-4" /> Diambil &amp; dibayar ojol
               </Button>
             )}
             {!isAgent && detail?.status === "paid" && (

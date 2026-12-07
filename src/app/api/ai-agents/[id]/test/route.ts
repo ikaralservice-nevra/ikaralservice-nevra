@@ -4,7 +4,14 @@ import { initDb } from "@/lib/init";
 import { getDb } from "@/lib/db";
 import { mapAiAgentConfig } from "@/lib/mappers";
 import { chatComplete, isProviderId, providerModels } from "@/lib/ai";
-import { buildAgentSystemPrompt, buildExtraContext } from "@/lib/baileys-sockets";
+import { buildAgentSystemPrompt, buildExtraContext, agentPromptHasPlaceholder } from "@/lib/baileys-sockets";
+import { buildProdukPriceContext } from "@/lib/produk-pricelist";
+import { buildServicePriceContext } from "@/lib/service-pricelist";
+import { getAgentDataAccess } from "@/lib/agent-api";
+import { resolveBrain } from "@/lib/openclaw-engine";
+const { resolveCabangPos } = require("@/lib/pos-catalog-policy.cjs") as {
+  resolveCabangPos: (store: string) => string | null;
+};
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -21,6 +28,9 @@ export async function POST(
   const body = (await req.json().catch(() => null)) as { message?: string } | null;
 
   const message = body?.message?.trim();
+  // Diagnostik internal (29 Nov 2026): kirim header x-debug-context: 1 untuk
+  // melihat konteks harga yang benar-benar diterima model. Tetap butuh auth.
+  const debugContext = req.headers.get("x-debug-context") === "1";
   if (!message) {
     return NextResponse.json({ error: "Pesan tes wajib diisi" }, { status: 400 });
   }
@@ -32,15 +42,51 @@ export async function POST(
     return NextResponse.json({ error: "AI Agent tidak ditemukan" }, { status: 404 });
   }
   const agent = mapAiAgentConfig(row);
-  const provider = isProviderId(agent.provider) ? agent.provider : "deepseek";
+  const rawProvider = (isProviderId(agent.provider) ? agent.provider : "deepseek") as Parameters<typeof chatComplete>[0];
+  // 07 Des 2026 (perintah Kapten): tombol tes WAJIB memakai jalur yang sama dengan
+  // produksi — engine "agent" = gateway OpenClaw (mkt-*) sebagai penangan utama,
+  // provider API key menjadi cadangan (fallback berantai di bawah).
+  const brain = resolveBrain(String(row.id ?? ""), rawProvider, agent.model);
+  const provider = (isProviderId(brain.provider) ? brain.provider : rawProvider) as Parameters<typeof chatComplete>[0];
+  const model = String(brain.model || agent.model);
 
   // Prompt & konteks SAMA persis dengan auto-reply produksi (21 Agu 2026):
   // katalog live (scope + price_source + query) + riwayat order (none di tes).
-  const system = buildAgentSystemPrompt(
-    row,
-    "Pelanggan Tes",
-    buildExtraContext(db, row, message, "")
-  );
+  // 12 Nov 2026 (perintah Kapten): uji coba WAJIB memakai konteks harga yang SAMA
+  // dengan produksi — sebelumnya hanya katalog lokal (87 barang), sehingga agent
+  // terlihat "tidak menyebut harga" padahal jalur WA asli menerima data ICIS.
+  let extraContext = buildExtraContext(db, row, message, "");
+  // 4 Des 2026: placeholder {{...}} diisi data yang SAMA dengan produksi; kosong -> kalimat aman.
+  const promptVars: Record<string, string> = { STATUS_ORDER: "tidak ada pesanan aktif" };
+  const priceSource = String(row.price_source ?? "");
+  const access = getAgentDataAccess(String(row.id ?? ""));
+  if (priceSource === "service" && access.service_pricelist) {
+    try {
+      const svc = await buildServicePriceContext(message);
+      if (svc) {
+        promptVars.DAFTAR_HARGA_SERVICE = svc;
+        if (!agentPromptHasPlaceholder(row, "DAFTAR_HARGA_SERVICE")) extraContext += "\n\n" + svc;
+      }
+    } catch { /* opsional */ }
+  }
+  if (priceSource === "service" && access.service_pricelist && !promptVars.DAFTAR_HARGA_SERVICE) {
+    extraContext +=
+      "\n\n[DATA HARGA SERVICE TIDAK TERSEDIA untuk pesan ini] Jangan menyebut angka harga apa pun. " +
+      "Jujur bahwa harganya belum ada di data, tanyakan tipe + keluhan, dan tawarkan cek ke admin/teknisi di store.";
+  }
+  if (priceSource === "produk") {
+    try {
+      const produkCtx = await buildProdukPriceContext(message, [], resolveCabangPos(String(row.store_name ?? "")));
+      if (produkCtx) {
+        const fotoRule = produkCtx.includes("foto siap dikirim")
+          ? "[ATURAN FOTO POS] Tulis GAMBAR hanya untuk produk yang ditandai foto siap dikirim."
+          : "[ATURAN FOTO POS] Tanpa foto pada data, jangan tulis GAMBAR atau mengaku foto tersedia.";
+        promptVars.DATA_KATALOG = produkCtx + "\n\n" + fotoRule;
+        if (!agentPromptHasPlaceholder(row, "DATA_KATALOG")) extraContext += "\n\n" + produkCtx + "\n\n" + fotoRule;
+      }
+    } catch { /* opsional */ }
+  }
+  const system = buildAgentSystemPrompt(row, "Pelanggan Tes", extraContext, promptVars);
 
   try {
     // 12 Sep 2026 (perintah Kapten): tombol tes memakai fallback yang SAMA dengan
@@ -55,10 +101,10 @@ export async function POST(
         return null;
       }
     };
-    let reply = await attempt(provider, agent.model);
+    let reply = await attempt(provider, model);
     if (reply === null) {
       await new Promise((r) => setTimeout(r, 800));
-      reply = await attempt(provider, agent.model);
+      reply = await attempt(provider, model);
     }
     if (reply === null && provider !== "deepseek") {
       const fbModel = providerModels("deepseek")[0] || "deepseek-chat";
@@ -90,7 +136,11 @@ export async function POST(
       new Date().toISOString()
     );
 
-    return NextResponse.json({ reply });
+    return NextResponse.json(
+      debugContext
+        ? { reply, context: extraContext, contextLength: extraContext.length, systemHasRawPlaceholder: /\{\{|\}\}/.test(system) }
+        : { reply }
+    );
   } catch (e) {
     return NextResponse.json(
       { error: (e as Error).message || "Gagal tes chat" },

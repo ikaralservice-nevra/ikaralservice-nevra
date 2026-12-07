@@ -301,6 +301,7 @@ export function mapSettings(r: Row): Settings {
     metaPageId: s(r.meta_page_id),
     igBusinessAccountId: s(r.ig_business_account_id),
     tiktokClientKey: s(r.tiktok_client_key),
+    aiEngine: s(r.ai_engine) === "agent" ? "agent" : "api",
     updatedAt: s(r.updated_at),
   };
 }

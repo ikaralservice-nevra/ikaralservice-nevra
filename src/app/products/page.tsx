@@ -679,7 +679,7 @@ export default function ProductsPage() {
                       <td className="px-3 py-2">
                         {p.image ? (
                           <img
-                            src={`data:image/jpeg;base64,${p.image}`}
+                            src={p.image.startsWith("/") || p.image.startsWith("http") ? p.image : `data:image/jpeg;base64,${p.image}`}
                             alt={p.name}
                             className="h-11 w-11 rounded-[6px] border border-border object-cover"
                           />

@@ -119,6 +119,23 @@ async function sendWife(text) {
 }
 
 /** Kirim alert ke Kapten + istri. Return ok = status kirim ke Kapten. */
+// ── LAPORAN PER-APLIKASI (perintah Kapten 7 Des 2026) ────────────────
+// Event per-item tidak lagi dikirim ke Telegram Kapten — dicatat ke
+// laporan aplikasi marketing.ikaral.id. Laporan harian/mingguan & balasan
+// perintah tetap lewat Telegram. Jalur istri TIDAK berubah.
+const fsLaporan = require("node:fs");
+function catatLaporanMkt(text) {
+  try {
+    fsLaporan.mkdirSync("/root/.openclaw/workspace/laporan/apps", { recursive: true });
+    const jam = new Date().toISOString().slice(0, 16).replace("T", " ");
+    fsLaporan.appendFileSync(
+      "/root/.openclaw/workspace/laporan/apps/marketing-ikaral.md",
+      "\n## [" + jam + " UTC]\n" + String(text || "").replace(/<[^>]+>/g, "") + "\n"
+    );
+  } catch (e) { console.error("[laporan] gagal tulis:", e.message); }
+  return true;
+}
+
 async function broadcast(text) {
   const ok = await sendMsg(ADMIN_CHAT_ID, text);
   await sendWife(text);
@@ -172,6 +189,13 @@ function storeCode(dev) {
   if (s.includes("manado")) return "MDC";
   if (s.includes("pusat") || s.includes("admin")) return "PUS";
   return s.replace(/[^a-z0-9]/g, "").slice(0, 3).toUpperCase();
+}
+
+/** 20 Nov 2026: tautan laman POS pada alert kupon (klik → langsung buka laman). */
+function kuponLinkLine(type) {
+  if (String(type) === "order_created") return `\n🔗 https://pos.ikaral.id/order`;
+  if (String(type) === "booking_kupon") return `\n🔗 https://pos.ikaral.id/kupon`;
+  return "";
 }
 
 /** Ikon + label kanal + kode cabang dari payload event.
@@ -244,6 +268,10 @@ async function pollIgInbox() {
       saveState({ lastIgRowid: Number(mx.r) || 0 });
       return;
     }
+    // 20 Nov 2026 (perintah Kapten): alert HANYA untuk pesan PERTAMA sebuah
+    // percakapan (chat pertama masuk) — bukan tiap pesan. Filter umur ≤45 menit
+    // mencegah banjir notif saat bridge re-sync riwayat lama (pesan lama punya
+    // created_at lama → dilewati senyap).
     const rows = db.prepare(`
       SELECT m.rowid AS rid, m.conversation_id AS cid, m.body, m.kind, m.created_at, c.name AS cust,
              d.store AS store, d.number AS devnum
@@ -252,6 +280,10 @@ async function pollIgInbox() {
       JOIN customers c ON c.id = conv.customer_id
       JOIN devices d ON d.id = m.device_id
       WHERE m.direction='in' AND d.connection_type='instagram' AND m.rowid > ?
+        AND m.created_at >= datetime('now','-45 minutes')
+        AND NOT EXISTS (SELECT 1 FROM messages m2
+                        WHERE m2.conversation_id = m.conversation_id
+                          AND m2.direction='in' AND m2.rowid < m.rowid)
       ORDER BY m.rowid ASC LIMIT 10`).all(Number(st.lastIgRowid) || 0);
     let maxRid = Number(st.lastIgRowid) || 0;
     for (const r of rows) {
@@ -318,27 +350,29 @@ const CAPTAIN_ONLY_TYPES = new Set([
   "login_fail",
   "spam_attempt",
   "command_attempt",
+  "handoff",
 ]);
 
+// ── 20 Nov 2026 (perintah Kapten): Telegram hanya untuk yang butuh tindakan ──
+// (1) chat PERTAMA masuk (2) kupon order dibuat (3) kupon booking service dibuat
+// + keamanan & handoff (AI ragu → manusia) khusus Kapten.
+// Tipe lain (angry_customer, want_human, lead_hot, product_missing, dll)
+// TIDAK dikirim ke Telegram lagi — cukup dipantau via dashboard /inbox.
 const IMPORTANT_TYPES = new Set([
   "login_fail",
-  "handoff",
-  "order_paid",
-  "order_created",
-  "restock_needed",
-  "order_pending_location",
-  "lead_hot",
-  "order_big",
-  "rude_words",
   "spam_attempt",
   "command_attempt",
-  "angry_customer",
-  "want_human",
-  "disappointed",
-  "ai_no_response",
+  "handoff",
   "new_incoming",
-  "form_komplain",
-  "form_komplain_diterima",
+  "order_created",
+  "booking_kupon",
+]);
+
+// Bot istri: hanya chat pertama masuk + kupon order/booking (20 Nov 2026, Kapten).
+const WIFE_TYPES = new Set([
+  "new_incoming",
+  "order_created",
+  "booking_kupon",
 ]);
 
 // ── 31 Agu 2026: pemetaan device → nomor & cabang ──────────────────────
@@ -465,7 +499,7 @@ async function pollEvents() {
       }
       let icon = {
         login: "✅", login_fail: "🚨", order_paid: "💵", handoff: "🫂",
-        lead_hot: "🔥", order_big: "💰", order_created: "🛒", restock_needed: "📦", product_missing: "🔍",
+        lead_hot: "🔥", order_big: "💰", order_created: "🛒", booking_kupon: "🎟️", restock_needed: "📦", product_missing: "🔍",
         rude_words: "🤬", spam_attempt: "🚫", command_attempt: "🧨",
         angry_customer: "😡", want_human: "👤", disappointed: "😞",
         ai_no_response: "🤖",
@@ -485,10 +519,16 @@ async function pollEvents() {
       }
       const text = String(r.type) === "new_incoming"
         ? incomingAlertText(db, r, di)
-        : `${icon} <b>${stripLeadingEmoji(String(r.title))}</b>\n${String(r.detail || "")}${cabangLine}${chanLine}\n🕐 ${String(r.created_at)}`;
-      const ok = CAPTAIN_ONLY_TYPES.has(String(r.type))
-        ? await sendMsg(ADMIN_CHAT_ID, text)
-        : await broadcast(text);
+        : `${icon} <b>${stripLeadingEmoji(String(r.title))}</b>\n${String(r.detail || "")}${cabangLine}${chanLine}\n🕐 ${String(r.created_at)}${kuponLinkLine(String(r.type))}`;
+      // 20 Nov 2026: istri hanya terima chat-pertama + kupon; sisanya Kapten saja.
+      // 7 Des 2026 (perintah Kapten): event -> laporan aplikasi, bukan Telegram Kapten.
+      let ok;
+      if (WIFE_TYPES.has(String(r.type))) {
+        await sendWife(text);
+        ok = catatLaporanMkt(text);
+      } else {
+        ok = catatLaporanMkt(text);
+      }
       db.prepare(`UPDATE monitor_events SET sent_at = ? WHERE id = ?`).run(
         ok ? new Date().toISOString() : new Date(Date.now() - 60 * 1000).toISOString(),
         String(r.id)
@@ -516,8 +556,7 @@ async function checkDeviceDown() {
         const last = st[key] ?? 0;
         if (now - last > DEVICE_DOWN_COOLDOWN_MS) {
           const cabang = cabangOf(d);
-          const ok = await sendMsg(
-            ADMIN_CHAT_ID,
+          const ok = await catatLaporanMkt(
             `📴 <b>WA DEVICE DOWN</b>\n${String(d.name)} (+${String(d.number ?? "")}) · 🏪 ${cabang} tidak terhubung selama ${Math.round(downFor / 60000)} menit.`
           );
           if (ok) { saveState({ [key]: now }); log("alarm device down:", id); }

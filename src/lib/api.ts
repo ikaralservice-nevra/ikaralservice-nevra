@@ -273,6 +273,14 @@ export const api = {
     if (!res.ok) throw new Error(json?.error || "Gagal impor master");
     return json as { total: number; inserted: number; updated: number; skipped: number; branches: Record<string, number> };
   },
+  syncPosMaster: () =>
+    request<{
+      ok: true;
+      total: number;
+      inserted: number;
+      updated: number;
+      branches: Record<string, { received: number; inserted: number; updated: number }>;
+    }>("/api/master/sync-pos", { method: "POST", body: JSON.stringify({}) }),
   branchPrices: (ids: string[]) =>
     request<{ prices: Record<string, Record<string, { cost: number; price: number; stock: number }>> }>(
       `/api/products/branch-prices${query({ ids: ids.join(",") })}`

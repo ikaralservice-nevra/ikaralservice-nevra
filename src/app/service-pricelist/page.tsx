@@ -121,7 +121,7 @@ export default function ServicePricelistPage() {
     <div className="space-y-6">
       <PageHeader
         title="Pricelist Service"
-        description="Daftar harga service Apple Devices dan Android — sumber data produk.ikaral.id. Harga Apple live dari service.ikaral.id."
+        description="Daftar harga service Apple Devices dan Android. Feed sumber harga belum tervalidasi pada API POS/Cloud."
         actions={
           <Button variant="outline" size="sm" onClick={() => void load(true)} loading={refreshing} disabled={refreshing}>
             <RefreshCw className="h-3.5 w-3.5" /> Segarkan
@@ -186,8 +186,8 @@ export default function ServicePricelistPage() {
         </div>
         <p className="text-xs text-text-muted">
           {platform === "ANDROID"
-            ? "Data Android dari produk.ikaral.id berisi daftar diagnosis/kerusakan; sebagian belum memiliki harga."
-            : "Harga Apple mengikuti service.ikaral.id (satu pintu). Estimasi dapat berubah setelah pengecekan teknisi."}
+            ? "Data Android hanya boleh digunakan setelah sumber dan harga service terverifikasi."
+            : "Estimasi Apple hanya boleh digunakan setelah feed resmi tervalidasi; harga final setelah pengecekan teknisi."}
           {updatedAt ? ` · Dimuat ${new Date(updatedAt).toLocaleString("id-ID")}` : ""}
         </p>
       </Card>

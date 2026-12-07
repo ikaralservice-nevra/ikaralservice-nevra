@@ -42,6 +42,37 @@ export async function register() {
     if (typeof n.unref === "function") n.unref();
     console.log("[boot] nudge loop aktif (interval 30 detik)");
 
+    // 20 Nov 2026 (perintah Kapten): handoff auto-resume — AI ambil alih
+    // kembali percakapan setelah N menit diam tanpa balasan manusia
+    // (kecuali line iKPOS — komplain ditangani iKPOS sampai selesai).
+    const hr = setInterval(() => {
+      void (async () => {
+        try {
+          const { runHandoffResumeLoop } = await import("@/lib/baileys-sockets");
+          runHandoffResumeLoop();
+        } catch {
+          /* resume aman */
+        }
+      })();
+    }, 60 * 1000);
+    if (typeof hr.unref === "function") hr.unref();
+    console.log("[boot] handoff auto-resume aktif (interval 60 detik)");
+
+    // 10 Nov 2026 (perintah Kapten): sequence pasca-pickup OJOL (COD manual)
+    // — #2 perjalanan (±2 mnt), #3 rating (setelah ETA), #4 terima kasih.
+    const pk = setInterval(() => {
+      void (async () => {
+        try {
+          const { runPickupFollowUps } = await import("@/lib/baileys-sockets");
+          await runPickupFollowUps();
+        } catch {
+          /* sequence pickup aman */
+        }
+      })();
+    }, 30 * 1000);
+    if (typeof pk.unref === "function") pk.unref();
+    console.log("[boot] pickup follow-up aktif (interval 30 detik)");
+
     // 20 Okt 2026 (perintah Kapten): follow-up harga service iKiko — tahap 1
     // harus presisi 4–7 detik, jadi dicek tiap 3 detik (query ringan ber-index).
     const pf = setInterval(() => {

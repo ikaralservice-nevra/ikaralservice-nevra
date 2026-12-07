@@ -397,6 +397,8 @@ export interface Settings {
   metaPageId: string;
   igBusinessAccountId: string;
   tiktokClientKey: string;
+  /** 07 Des 2026: mesin AI — "api" (provider API key) atau "agent" (OpenClaw gateway). */
+  aiEngine: "api" | "agent";
   updatedAt: string;
 }
 

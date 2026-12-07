@@ -59,6 +59,14 @@ Pusat penjualan & layanan **iKARAL** via **WhatsApp + DM Instagram** dengan AI a
 
 ## 6. Riwayat perubahan (terbaru → lama)
 
+**29 Nov 2026 — HARGA AGENT (Thex, perintah Kapten):**
+- **iKiko**: rumus harga resmi engine service.ikaral.id dipasang di prompt (margin part + jasa dasar + kesulitan + premi risiko + pembulatan; dilarang markup persen total). Daftar harga resmi service.ikaral.id tetap sumber pertama. CS Playbook natural/profesional ditambahkan.
+- **Nevra**: harga & stok WAJIB dari POS (API master `/api/master/barang?all=true` + X-Api-Key; semua cabang, tanpa rate-limit publik 20/menit). Foto dari ICIS per SKU. Stok ≥1 = READY; setiap harga wajib baris GAMBAR. Sales Playbook ditambahkan.
+- **Bug fix**: angka model 1 digit (Redmi 9/Note 8) sebelumnya dibuang filter kata → pencarian melebar. Kini dipertahankan. Filter jenis barang + skor stok/foto mencegah "baterai" dijawab anti gores.
+- **Order**: item live memakai kode barang POS sebagai SKU agar jembatan order → POS bisa memetakan barang.
+- Diagnostik: header `x-debug-context: 1` pada `POST /api/ai-agents/:id/test` (auth) mengembalikan konteks harga.
+- Backup: `/root/backups/marketing-agent-fix-20261129/` + `/root/backups/marketing-next-bak-20261129/`.
+
 **2 Okt 2026 — STABILISASI + META (Agent King, izin Captain):**
 - **B1** Voice note WA: fallback download ganda + cek buffer + log error (akar bug transkripsi sedang dipantau via log).
 - **B2** Dedupe echo balasan IG di ig-bridge (±2 menit, body sama) + 16 baris duplikat lama dibersihkan.

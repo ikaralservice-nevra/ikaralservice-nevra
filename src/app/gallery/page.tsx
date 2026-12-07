@@ -89,6 +89,8 @@ export default function GalleryPage() {
   const [masterBranch, setMasterBranch] = useState("");
   const [masterLoading, setMasterLoading] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [syncingMaster, setSyncingMaster] = useState(false);
+  const [canSyncMaster, setCanSyncMaster] = useState(false);
   const [autoBusy, setAutoBusy] = useState(false);
   const [autoProgress, setAutoProgress] = useState({ done: 0, target: 0, last: "" });
   const masterFileRef = useRef<HTMLInputElement>(null);
@@ -146,6 +148,14 @@ export default function GalleryPage() {
   useEffect(() => {
     void loadMaster("", "");
   }, [loadMaster]);
+
+  useEffect(() => {
+    let alive = true;
+    api.authMe().then(({ user }) => {
+      if (alive) setCanSyncMaster(user?.role === "owner" || user?.role === "admin");
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
 
   useEffect(() => {
     if (!masterDetail) {
@@ -334,6 +344,24 @@ export default function GalleryPage() {
     }
   };
 
+  const handlePosMasterSync = async () => {
+    setSyncingMaster(true);
+    try {
+      const res = await api.syncPosMaster();
+      await loadMaster(masterQ, masterBranch);
+      const palu = res.branches.Palu;
+      const tondano = res.branches.Tondano;
+      toast({
+        title: "Master POS tersinkron",
+        description: `${res.total.toLocaleString("id-ID")} baris · Palu ${palu?.inserted ?? 0} baru/${palu?.updated ?? 0} diperbarui · Tondano ${tondano?.inserted ?? 0} baru/${tondano?.updated ?? 0} diperbarui.`,
+      });
+    } catch (e) {
+      toast({ title: "Sinkronisasi POS gagal", description: (e as Error).message, variant: "error" });
+    } finally {
+      setSyncingMaster(false);
+    }
+  };
+
   const runAutoBatch = async (target = 12) => {
     setAutoBusy(true);
     setAutoProgress({ done: 0, target, last: "" });
@@ -459,104 +487,9 @@ export default function GalleryPage() {
         ))}
       </div>
 
-      {/* 28 Okt 2026 — Master Barang (Excel POS) di tab Dokumen */}
-      {filter === "document" && (
-        <Card className="space-y-4 p-4">
-          <input
-            ref={masterFileRef}
-            type="file"
-            accept=".xlsx,.xls"
-            className="hidden"
-            onChange={(e) => handleMasterImport(e.target.files?.[0] ?? null)}
-          />
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <p className="flex items-center gap-2 text-sm font-semibold text-text">
-                <Database className="h-4 w-4 text-accent" /> Master Barang POS
-              </p>
-              <p className="mt-1 text-xs text-text-muted">
-                Sumber nama & harga untuk Galeri AI. Excel: kodeBarang, namaBarang, kategori, hargaBeli,
-                nilaiMargin, hargaJual, stok, barcode, cabang.
-              </p>
-              <div className="mt-2 flex flex-wrap gap-2">
-                <Badge variant="info">{masterTotal.toLocaleString("id-ID")} baris</Badge>
-                {Object.entries(masterBranches).map(([branch, count]) => (
-                  <Badge key={branch} variant="default">{branch}: {count.toLocaleString("id-ID")}</Badge>
-                ))}
-              </div>
-            </div>
-            <Button onClick={() => masterFileRef.current?.click()} loading={importing}>
-              <FileSpreadsheet className="h-4 w-4" /> Import Excel Master
-            </Button>
-          </div>
-
-          <div className="flex flex-col gap-2 sm:flex-row">
-            <div className="relative flex-1">
-              <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-text-muted" />
-              <Input
-                className="pl-9"
-                placeholder="Cari nama / kode / barcode / kategori..."
-                value={masterQ}
-                onChange={(e) => setMasterQ(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") void loadMaster(masterQ, masterBranch);
-                }}
-              />
-            </div>
-            <Select value={masterBranch} onChange={(e) => { setMasterBranch(e.target.value); void loadMaster(masterQ, e.target.value); }}>
-              <option value="">Semua cabang</option>
-              <option value="Palu">Palu</option>
-              <option value="Tondano">Tondano</option>
-            </Select>
-            <Button variant="secondary" onClick={() => void loadMaster(masterQ, masterBranch)} loading={masterLoading}>
-              <RefreshCw className="h-4 w-4" /> Cari
-            </Button>
-          </div>
-
-          <div className="max-h-72 overflow-auto rounded-[8px] border border-border">
-            <table className="w-full min-w-[760px] text-sm">
-              <thead className="sticky top-0 bg-surface-2 text-left text-xs uppercase text-text-muted">
-                <tr>
-                  <th className="px-3 py-2">Nama Barang</th>
-                  <th className="px-3 py-2">Kode</th>
-                  <th className="px-3 py-2">Kategori</th>
-                  <th className="px-3 py-2 text-right">Palu (jual)</th>
-                  <th className="px-3 py-2 text-right">Tondano (jual)</th>
-                  <th className="px-3 py-2 w-[60px]"></th>
-                </tr>
-              </thead>
-              <tbody>
-                {masterGroups.map((g) => (
-                  <tr key={`${g.kode}-${g.nama}`} className="border-t border-border">
-                    <td className="px-3 py-2 font-medium text-text">{g.nama}</td>
-                    <td className="px-3 py-2 text-text-muted">{g.kode}</td>
-                    <td className="px-3 py-2 text-text-muted">{g.kategori}</td>
-                    <td className="px-3 py-2 text-right">{g.palu ? formatRupiah(g.palu.harga_jual) : "-"}</td>
-                    <td className="px-3 py-2 text-right">{g.tondano ? formatRupiah(g.tondano.harga_jual) : "-"}</td>
-                    <td className="px-3 py-2 text-right">
-                      <button
-                        type="button"
-                        title="Detail modal, stok & histori (icon mata)"
-                        onClick={() => setMasterDetail(g)}
-                        className="rounded p-1 text-text-muted hover:text-text"
-                      >
-                        <Eye className="h-4 w-4" />
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-                {!masterGroups.length && (
-                  <tr><td colSpan={6} className="px-3 py-8 text-center text-text-muted">Belum ada master. Import Excel dulu.</td></tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-          <p className="text-xs text-text-muted">
-            {masterTotal > masterRows.length ? `Menampilkan ${masterRows.length} dari ${masterTotal.toLocaleString("id-ID")} baris. ` : ""}
-            Harga Palu & Tondano disimpan terpisah; agent memakai harga sesuai cabang.
-          </p>
-        </Card>
-      )}
+      {/* 07 Des 2026 (perintah Kapten): panel Master Barang DIHAPUS dari Gallery.
+          Data master_items (10.703 nama) diarsipkan ke master_items_archive_20261207
+          lalu dikosongkan. Detail: CATATAN-PEKERJAAN-20261207.md di folder aplikasi. */}
 
       {(filter === "all" || filter === "image") && (
         <div className="flex flex-wrap items-center gap-2 rounded-[8px] border border-border bg-surface-2/60 p-3">

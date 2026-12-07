@@ -5,6 +5,10 @@
 //   pemicu kepercayaan bahwa calon customer NYATA (filter kompetitor/heaters).
 // Follow-up 2x: ±8 menit setelah minta sharelok, lalu besoknya jam 13:00 WITA.
 import { getDb } from "./db";
+const {
+  computeFollowUpTimes: computeFollowUpTimesPolicy,
+  rescheduleStage2IfAlreadyDue,
+} = require("./service-booking-policy.cjs") as typeof import("./service-booking-policy.cjs");
 
 export const BOOKING_DIRECTIVE = "BOOKING: MULAI";
 export const IKIKO_AGENT_ID = "aia_ikiko_cs";
@@ -43,6 +47,7 @@ export interface BookingRow {
   lng: number | null;
   location_label: string;
   distance_m: number;
+  queue_no: string;
   kupon_path: string;
   kupon_sent_at: string | null;
   followup1_at: string | null;
@@ -66,15 +71,26 @@ export function nextBookingCode(db: ReturnType<typeof getDb>): string {
   return `${prefix}-${String(last + 1).padStart(4, "0")}`;
 }
 
+/** Nomor antrian store (per hari, WITA): A-01, A-02, ... — dicetak di kupon/konfirmasi. */
+export function nextQueueNo(db: ReturnType<typeof getDb>): string {
+  try {
+    const wita = new Date(Date.now() + 8 * 3600 * 1000);
+    const day = wita.toISOString().slice(0, 10);
+    // awal hari WITA dalam UTC = 00:00 WITA - 8 jam
+    const startUtc = new Date(`${day}T00:00:00.000Z`).getTime() - 8 * 3600 * 1000;
+    const row = db
+      .prepare(`SELECT COUNT(*) AS c FROM service_bookings WHERE created_at >= ?`)
+      .get(new Date(startUtc).toISOString()) as { c?: number } | undefined;
+    const n = Number(row?.c ?? 0) + 1;
+    return `A-${String(n).padStart(2, "0")}`;
+  } catch {
+    return "";
+  }
+}
+
 /** Waktu follow-up: #1 = +8 menit, #2 = besoknya 13:00 WITA (perintah Kapten). */
 export function computeFollowUpTimes(fromIso: string): { fu1: string; fu2: string } {
-  const base = new Date(fromIso);
-  const fu1 = new Date(base.getTime() + 8 * 60 * 1000);
-  // Besok jam 13:00 WITA = 05:00 UTC.
-  const next = new Date(base.getTime() + 24 * 3600 * 1000);
-  next.setUTCHours(5, 0, 0, 0);
-  if (next.getTime() <= base.getTime()) next.setUTCDate(next.getUTCDate() + 1);
-  return { fu1: fu1.toISOString(), fu2: next.toISOString() };
+  return computeFollowUpTimesPolicy(fromIso);
 }
 
 export function normalizePhone(raw: string): string {
@@ -127,11 +143,11 @@ export function createDraftBooking(
   const now = new Date().toISOString();
   const id = `svcb_${Math.random().toString(36).slice(2, 10)}`;
   const code = nextBookingCode(db);
-  const { fu1, fu2 } = computeFollowUpTimes(now);
+  const queueNo = nextQueueNo(db);
   db.prepare(
     `INSERT INTO service_bookings (id, code, conversation_id, customer_id, device_id, agent_id, source,
-       customer_name, status, followup1_at, followup2_at, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, 'whatsapp', ?, 'menunggu_data', ?, ?, ?, ?)`
+       customer_name, status, queue_no, followup1_at, followup2_at, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, 'whatsapp', ?, 'menunggu_data', ?, NULL, NULL, ?, ?)`
   ).run(
     id,
     code,
@@ -140,8 +156,7 @@ export function createDraftBooking(
     opts.deviceId,
     opts.agentId,
     String(opts.customerName ?? ""),
-    fu1,
-    fu2,
+    queueNo,
     now,
     now
   );
@@ -187,6 +202,9 @@ export function updateBookingFromTemplate(
   data: BookingTemplateData
 ): BookingRow | undefined {
   const now = new Date().toISOString();
+  const current = db.prepare(`SELECT status FROM service_bookings WHERE id = ?`).get(bookingId) as
+    | { status?: string }
+    | undefined;
   const set: string[] = ["updated_at = ?"];
   const params: (string | number | null)[] = [now];
   const put = (col: string, val?: string) => {
@@ -201,9 +219,15 @@ export function updateBookingFromTemplate(
   put("brand", data.brand);
   put("model", data.model);
   put("complaint", data.complaint);
-  // Status: kalau data inti lengkap → tunggu sharelok.
+  // Begin location reminders only after data is complete; do not revive old
+  // draft deadlines that expired while the customer was still filling the form.
   if (data.name && data.phone) {
     set.push(`status = 'menunggu_lokasi'`);
+    if (String(current?.status ?? "") === "menunggu_data") {
+      const { fu1, fu2 } = computeFollowUpTimes(now);
+      set.push("followup1_at = ?", "followup2_at = ?", "followup1_sent_at = NULL", "followup2_sent_at = NULL");
+      params.push(fu1, fu2);
+    }
   }
   params.push(bookingId);
   db.prepare(`UPDATE service_bookings SET ${set.join(", ")} WHERE id = ?`).run(...params);
@@ -327,6 +351,7 @@ export function dueFollowUps(db: ReturnType<typeof getDb>): (BookingRow & { fu_s
        UNION ALL
        SELECT *, 2 AS fu_stage FROM service_bookings
        WHERE status = 'menunggu_lokasi' AND followup2_at IS NOT NULL AND followup2_at <= ? AND followup2_sent_at IS NULL
+         AND followup1_sent_at IS NOT NULL
        ORDER BY created_at ASC LIMIT 5`
     )
     .all(now, now) as unknown as (BookingRow & { fu_stage: 1 | 2 })[];
@@ -337,6 +362,17 @@ export function markFollowUpSent(db: ReturnType<typeof getDb>, bookingId: string
   const now = new Date().toISOString();
   const col = stage === 1 ? "followup1_sent_at" : "followup2_sent_at";
   db.prepare(`UPDATE service_bookings SET ${col} = ?, updated_at = ? WHERE id = ?`).run(now, now, bookingId);
+  if (stage === 1) {
+    const row = db.prepare(`SELECT followup2_at, followup2_sent_at FROM service_bookings WHERE id = ?`).get(bookingId) as
+      | { followup2_at?: string | null; followup2_sent_at?: string | null }
+      | undefined;
+    if (row?.followup2_at && !row.followup2_sent_at) {
+      const next = rescheduleStage2IfAlreadyDue(String(row.followup2_at), now);
+      if (next !== row.followup2_at) {
+        db.prepare(`UPDATE service_bookings SET followup2_at = ?, updated_at = ? WHERE id = ?`).run(next, now, bookingId);
+      }
+    }
+  }
 }
 
 /** Teks follow-up — WAJIB lembut, ramah, baik (perintah Kapten). */

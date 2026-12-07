@@ -64,7 +64,7 @@ const GPT5_MIN_COMPLETION_TOKENS = 1200;
 // deepseek-v4-flash / deepseek-v4-pro = model REASONING juga (balas reasoning_content).
 // Budget max_tokens kecil bikin reasoning menghabiskan semua token -> content KOSONG
 // (bug 30 Agu 2026: pelanggan tidak dibalas). Naikkan budget minimal biar ada sisa utk jawaban.
-const DEEPSEEK_REASONING_MIN_TOKENS = 2000;
+const DEEPSEEK_REASONING_MIN_TOKENS = 3500;
 
 function extractJson(raw: string): Record<string, unknown> {
   const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
@@ -109,7 +109,7 @@ export async function callChat(
   // ── OpenClaw Agent (22 Agu 2026): aplikasi memanggil agent OpenClaw via
   //    gateway lokal (VPS 212) sebagai mesin penggerak. model = agentId.
   if (provider === "openclaw") {
-    return callOpenClawAgent(model, system, userText, history);
+    return callOpenClawHttp(model, system, userText, history);
   }
 
   const key = getProviderKey(provider);
@@ -197,6 +197,58 @@ export async function callChat(
     throw new Error(json?.error?.message || `Gemini error ${res.status}`);
   }
   return json.candidates[0].content?.parts?.map((p) => p.text ?? "").join("") ?? "";
+}
+
+/**
+ * OpenClaw Agent via HTTP gateway (07 Des 2026, perintah Kapten).
+ * Model = agentId (mkt-sales / mkt-cs / mkt-complain). Aplikasi tetap pemilik
+ * riwayat percakapan + data katalog; gateway hanya menghasilkan balasan.
+ * Session key selalu agent-scoped dan unik per panggilan agar tidak ada
+ * kebocoran konteks antar pelanggan.
+ */
+async function callOpenClawHttp(
+  agentId: string,
+  system: string,
+  userText: string,
+  history?: ChatHistoryItem[]
+): Promise<string> {
+  const base = (process.env.OPENCLAW_BASE_URL || process.env.OPENCLAW_URL || "http://127.0.0.1:18789").replace(/\/$/, "");
+  const token = process.env.OPENCLAW_TOKEN || "";
+  if (!token) throw new Error("OPENCLAW_TOKEN belum diisi di .env aplikasi.");
+  const prior = (history ?? [])
+    .filter((h) => h && (h.role === "user" || h.role === "assistant") && typeof h.content === "string" && h.content.trim())
+    .slice(-10);
+  const messages = [
+    { role: "system", content: system },
+    ...prior.map((h) => ({ role: h.role, content: h.content })),
+    { role: "user", content: userText },
+  ];
+  const sessionKey = `agent:${agentId}:wa:${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 75000);
+  try {
+    const res = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+        "x-openclaw-session-key": sessionKey,
+      },
+      body: JSON.stringify({ model: `openclaw/${agentId}`, stream: false, messages }),
+      signal: ctrl.signal,
+    });
+    const raw = await res.text();
+    const json = (() => { try { return JSON.parse(raw); } catch { return null; } })() as
+      | { choices?: { message?: { content?: string } }[]; error?: { message?: string } }
+      | null;
+    const text = json?.choices?.[0]?.message?.content;
+    if (!res.ok || !text || !String(text).trim()) {
+      throw new Error(json?.error?.message || `OpenClaw agent error ${res.status}`);
+    }
+    return String(text).trim();
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**

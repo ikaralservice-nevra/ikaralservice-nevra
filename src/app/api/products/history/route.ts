@@ -3,6 +3,7 @@ import { requireAuth } from "@/lib/auth";
 import { initDb } from "@/lib/init";
 import { getDb } from "@/lib/db";
 import { getBranchPrices } from "@/lib/master";
+const { canSeeMasterFinance, filterMasterHistory, maskMasterDetail } = require("@/lib/master-access.cjs") as typeof import("@/lib/master-access.cjs");
 
 export const dynamic = "force-dynamic";
 
@@ -26,7 +27,7 @@ export async function GET(req: NextRequest) {
       { status: 400 }
     );
   }
-  const canSeeCost = auth.role === "owner" || auth.role === "admin";
+  const canSeeCost = canSeeMasterFinance(auth.role);
 
   const idWhere: string[] = [];
   const params: string[] = [];
@@ -38,9 +39,9 @@ export async function GET(req: NextRequest) {
     idWhere.push("master_item_id = ?");
     params.push(masterItemId);
   }
-  const costFilter = canSeeCost ? "" : `AND field <> 'cost'`;
+  const costFilter = canSeeCost ? "" : `AND field NOT IN ('cost','import_master','master_import_update')`;
 
-  const history = db
+  let history = db
     .prepare(
       `SELECT id, product_id, master_item_id, field, old_value, new_value, source, actor, created_at
        FROM product_history
@@ -49,6 +50,7 @@ export async function GET(req: NextRequest) {
        LIMIT 200`
     )
     .all(...params) as Record<string, unknown>[];
+  history = filterMasterHistory(history, auth.role);
 
   // Harga per cabang (produk)
   let branchPrices: Record<string, { cost?: number; price: number; stock: number }> = {};
@@ -69,7 +71,7 @@ export async function GET(req: NextRequest) {
          WHERE g.product_id = ? AND COALESCE(m.supplier,'') <> '' LIMIT 1`
       )
       .get(productId) as { supplier?: string } | undefined;
-    supplier = row?.supplier ?? "";
+    supplier = canSeeCost ? row?.supplier ?? "" : "";
   }
 
   // Detail master bila query per master item
@@ -83,8 +85,7 @@ export async function GET(req: NextRequest) {
            FROM master_items WHERE id = ?`
         )
         .get(masterItemId) as Record<string, unknown> | undefined) ?? null;
-    if (master && !canSeeCost) master.harga_beli = null;
-    if (master && !canSeeCost) master.margin = null;
+    master = maskMasterDetail(master, auth.role);
   }
 
   return NextResponse.json({ history, branchPrices, supplier, master });

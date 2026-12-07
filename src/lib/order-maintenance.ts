@@ -8,8 +8,9 @@
  */
 import { getDb } from "./db";
 import { monitorEvent } from "./monitor";
+const { ORDER_STALE_AGE_MS } = require("./order-followup-policy.cjs") as { ORDER_STALE_AGE_MS: number };
 
-export const ORDER_STALE_AGE_MS = 2 * 24 * 60 * 60 * 1000;
+export { ORDER_STALE_AGE_MS };
 
 export interface AutoCancelResult {
   cancelled: string[];

@@ -225,9 +225,9 @@ export default function BookingServicePage() {
             </div>
             <div className="flex justify-end gap-2">
               {detail.hasKupon && (
-                <a href={`/api/service-bookings/${encodeURIComponent(detail.id)}/kupon?format=png&download=1`}>
+                <a href={`/api/service-bookings/${encodeURIComponent(detail.id)}/kupon?format=pdf&download=1`}>
                   <Button variant="outline">
-                    <Download className="h-4 w-4" /> Unduh Kupon
+                    <Download className="h-4 w-4" /> Unduh Kupon PDF
                   </Button>
                 </a>
               )}

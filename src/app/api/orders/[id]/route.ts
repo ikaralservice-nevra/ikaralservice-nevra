@@ -3,7 +3,7 @@ import { requireAuth } from "@/lib/auth";
 import { initDb } from "@/lib/init";
 import { getDb, nowIso } from "@/lib/db";
 import { mapOrder } from "@/lib/mappers";
-import { autoTagCustomer, sendOrderNota } from "@/lib/baileys-sockets";
+import { autoTagCustomer, sendOrderNota, startPickupSequence } from "@/lib/baileys-sockets";
 import { monitorEvent } from "@/lib/monitor";
 
 export const dynamic = "force-dynamic";
@@ -172,6 +172,13 @@ export async function PATCH(
       }
     } catch {
       /* struk PDF otomatis best-effort — tidak menggagalkan transaksi */
+    }
+    // 10 Nov 2026 (perintah Kapten): barang diambil & dibayar OJOL → jalankan
+    // sequence pesan pasca-pickup (diambil → perjalanan → rating → terima kasih).
+    try {
+      await startPickupSequence(db, id);
+    } catch {
+      /* sequence best-effort — transaksi tetap sah */
     }
   }
 

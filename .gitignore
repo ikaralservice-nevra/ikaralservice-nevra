@@ -11,3 +11,9 @@ node_modules/
 bot/.bot-state.json
 tsconfig.tsbuildinfo
 backup-20261008/
+
+# 07 Des 2026: jangan ikut repo — rahasia & backup
+.env*
+!.env.example
+.data*/
+*.bak-*

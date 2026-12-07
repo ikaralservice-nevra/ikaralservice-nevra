@@ -133,14 +133,14 @@ export const STORES: StoreInfo[] = [
     name: "iKaral Apple Service Palu",
     address: "Jl. H. Hayun, Besusu Bar., Kec. Palu Tim., Kota Palu, Sulawesi Tengah 94231",
     point: { lat: -0.8920965, lng: 119.8677103 },
-    mapsUrl: "https://maps.app.goo.gl/kboVhRGLALJUxpWX7",
+    mapsUrl: "https://maps.app.goo.gl/BzR2JyMH4ZdXUeXn9",
   },
   {
     id: "tondano",
     name: "Apple Service Tondano",
     address: "JL. Sam Ratulangi Lingkar I, Wawalintouan, Ranowangko, Tondano Timur, Minahasa, Sulawesi Utara",
     point: { lat: 1.3026838, lng: 124.9113918 },
-    mapsUrl: "https://maps.app.goo.gl/zR7yaukq5kjCJFz18",
+    mapsUrl: "https://maps.app.goo.gl/Rw1VFptnPdrSPEuc7",
   },
 ];
 

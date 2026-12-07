@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
 import { initDb } from "@/lib/init";
 import { listMasterItems } from "@/lib/master";
+const { maskMasterRow } = require("@/lib/master-access.cjs") as typeof import("@/lib/master-access.cjs");
 
 export const dynamic = "force-dynamic";
 
@@ -15,10 +16,7 @@ export async function GET(req: NextRequest) {
     branch: searchParams.get("branch") ?? "",
     limit: Number(searchParams.get("limit") ?? 50),
   });
-  // 28 Okt 2026 — harga beli (modal) rahasia: hanya owner/admin.
-  // Role user (monitoring) tetap boleh lihat harga jual & stok.
-  if (auth.role !== "owner" && auth.role !== "admin") {
-    for (const row of result.rows) row.harga_beli = 0;
-  }
-  return NextResponse.json(result);
+  // HPP, margin, supplier hanya untuk Owner/Admin; role lain tetap melihat
+  // kode, nama, harga jual dan stok yang dibutuhkan operasional.
+  return NextResponse.json({ ...result, rows: result.rows.map((row) => maskMasterRow(row, auth.role)) });
 }

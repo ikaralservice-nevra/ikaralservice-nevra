@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import fs from "node:fs";
+import path from "node:path";
 import { initDb } from "@/lib/init";
 import { getDb } from "@/lib/db";
 import { getAgentProductScope, productIsInAgentScope, requireAgentScope } from "@/lib/agent-api";
@@ -48,7 +50,25 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ sku: string
     return NextResponse.json({ error: "Produk belum punya foto. Gunakan fitur 'Cari Gambar AI' / upload dari galeri." }, { status: 404 });
   }
 
-  const buf = Buffer.from(data, "base64");
+  let fileBuf: Buffer | null = null;
+  if (/^https?:\/\//i.test(data)) {
+    try {
+      const res = await fetch(data, { signal: AbortSignal.timeout(15000) });
+      if (res.ok) {
+        fileBuf = Buffer.from(await res.arrayBuffer());
+        mediaType = res.headers.get("content-type") || mediaType;
+      }
+    } catch { /* fallback base64 */ }
+  } else if (data.startsWith("/")) {
+    try {
+      const p = path.join(process.cwd(), "public", data.replace(/^\/+/, ""));
+      if (fs.existsSync(p)) {
+        fileBuf = fs.readFileSync(p);
+        mediaType = /\.webp$/i.test(p) ? "image/webp" : mediaType;
+      }
+    } catch { /* fallback base64 */ }
+  }
+  const buf = fileBuf ?? Buffer.from(data, "base64");
   return new NextResponse(new Uint8Array(buf), {
     status: 200,
     headers: {

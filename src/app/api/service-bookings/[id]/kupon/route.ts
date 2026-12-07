@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { requireAuth } from "@/lib/auth";
 import { initDb } from "@/lib/init";
 import { getDb } from "@/lib/db";
-import { buildServiceKuponPng } from "@/lib/service-kupon";
+import { buildServiceKuponPdf, buildServiceKuponPng, type ServiceKuponInput } from "@/lib/service-kupon";
 
 export const dynamic = "force-dynamic";
 
@@ -37,7 +37,7 @@ export async function GET(
     .get(String(b.device_id ?? "")) as { number?: string; store?: string } | undefined;
   const isSulut = /manado|tondano/i.test(String(devRow?.store ?? ""));
 
-  const png = await buildServiceKuponPng({
+  const kuponInput: ServiceKuponInput = {
     code: String(b.code ?? id),
     createdAt: String(b.created_at ?? ""),
     customerName: String(b.customer_name ?? "Pelanggan"),
@@ -55,14 +55,16 @@ export async function GET(
     storeLine: isSulut
       ? "Jl. Sam Ratulangi Lingkar I, Wawalintouan, Tondano Timur"
       : "Jl. H. Hayun, Besusu Bar., Palu Timur",
-  });
+  };
 
   const download = req.nextUrl.searchParams.get("download");
+  const format = req.nextUrl.searchParams.get("format") === "pdf" ? "pdf" : "png";
   const safeCode = String(b.code ?? id).replace(/[^a-zA-Z0-9-]/g, "");
-  return new NextResponse(new Uint8Array(png), {
+  const file = format === "pdf" ? await buildServiceKuponPdf(kuponInput) : await buildServiceKuponPng(kuponInput);
+  return new NextResponse(new Uint8Array(file), {
     headers: {
-      "Content-Type": "image/png",
-      "Content-Disposition": `${download ? "attachment" : "inline"}; filename="Kupon-Service-${safeCode}.png"`,
+      "Content-Type": format === "pdf" ? "application/pdf" : "image/png",
+      "Content-Disposition": `${download ? "attachment" : "inline"}; filename="Kupon-Service-${safeCode}.${format}"`,
     },
   });
 }

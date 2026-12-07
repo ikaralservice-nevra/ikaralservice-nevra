@@ -541,6 +541,8 @@ export function ensureSchema() {
     CREATE INDEX IF NOT EXISTS idx_service_bookings_status ON service_bookings (status, followup1_at);
     CREATE INDEX IF NOT EXISTS idx_service_bookings_convo ON service_bookings (conversation_id, created_at);
   `);
+  // 12 Nov 2026 (perintah Kapten): nomor antrian store untuk booking service (iKiko).
+  addColumnIfMissing(conn, "service_bookings", "queue_no", "queue_no TEXT NOT NULL DEFAULT ''");
   conn.exec(`
     CREATE TABLE IF NOT EXISTS service_complaints (
       id TEXT PRIMARY KEY,
@@ -708,6 +710,14 @@ export function ensureSchema() {
   // 08 Sep 2026: follow-up order otomatis (20-35 mnt) & terima kasih + video unboxing.
   addColumnIfMissing(conn, "orders", "followup_sent_at", "followup_sent_at TEXT");
   addColumnIfMissing(conn, "orders", "thanks_sent_at", "thanks_sent_at TEXT");
+  // 10 Nov 2026 (perintah Kapten): sequence pasca-pickup OJOL (COD manual).
+  // pickup_at = saat admin klik "Diambil & dibayar ojol"; eta_min = estimasi tiba;
+  // travel_notified_at / delivery_check_at / rating_asked_at = penanda anti-dobel.
+  addColumnIfMissing(conn, "orders", "pickup_at", "pickup_at TEXT");
+  addColumnIfMissing(conn, "orders", "eta_min", "eta_min INTEGER NOT NULL DEFAULT 0");
+  addColumnIfMissing(conn, "orders", "travel_notified_at", "travel_notified_at TEXT");
+  addColumnIfMissing(conn, "orders", "delivery_check_at", "delivery_check_at TEXT");
+  addColumnIfMissing(conn, "orders", "rating_asked_at", "rating_asked_at TEXT");
   addColumnIfMissing(conn, "devices", "store", "store TEXT NOT NULL DEFAULT ''");
   conn.exec(`
     CREATE TABLE IF NOT EXISTS customer_notes (
@@ -898,6 +908,9 @@ export function ensureSchema() {
   addColumnIfMissing(conn, "gallery", "ai_source", "ai_source TEXT NOT NULL DEFAULT ''");
   addColumnIfMissing(conn, "gallery", "published_at", "published_at TEXT");
   addColumnIfMissing(conn, "settings", "default_price_branch", "default_price_branch TEXT NOT NULL DEFAULT 'Palu'");
+  // 07 Des 2026 (perintah Kapten): pilih mesin AI — "api" (provider API key)
+  // atau "agent" (agent OpenClaw gateway sebagai otak; WA tetap di aplikasi).
+  addColumnIfMissing(conn, "settings", "ai_engine", "ai_engine TEXT NOT NULL DEFAULT 'api'");
   // 30 Okt 2026 (perintah Kapten): laman "Orderan Batal" — catat waktu order dibatalkan.
   addColumnIfMissing(conn, "orders", "cancelled_at", "cancelled_at TEXT");
 }
